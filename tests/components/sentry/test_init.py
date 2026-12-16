@@ -1,31 +1,46 @@
 """Tests for Sentry integration."""
 
+from collections.abc import Generator
 import logging
-from unittest.mock import Mock, patch
+from typing import Any
+from unittest.mock import MagicMock, patch
 
 import pytest
 from pytest_homeassistant.common import MockConfigEntry
 
-from homeassistant.components.sentry import DATA_COLLECTION, process_before_send
+from homeassistant.components.sentry import DATA_COLLECTION
 from homeassistant.components.sentry.const import (
     CONF_DSN,
     CONF_ENVIRONMENT,
-    CONF_EVENT_CUSTOM_COMPONENTS,
     CONF_EVENT_HANDLED,
-    CONF_EVENT_THIRD_PARTY_PACKAGES,
     CONF_TRACING,
     CONF_TRACING_SAMPLE_RATE,
     DOMAIN,
 )
+from homeassistant.components.sentry.event_processor import SentryEventProcessor
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import __version__ as current_version
 from homeassistant.core import HomeAssistant
+
+DSN = "http://public@example.com/1"
+
+
+@pytest.fixture(name="sentry_mock")
+def sentry_mock_fixture() -> Generator[MagicMock]:
+    """Mock the Sentry SDK."""
+    with (
+        patch("homeassistant.components.sentry.AioHttpIntegration"),
+        patch("homeassistant.components.sentry.SqlalchemyIntegration"),
+        patch("homeassistant.components.sentry.LoggingIntegration"),
+        patch("homeassistant.components.sentry.sentry_sdk") as sentry_mock,
+    ):
+        yield sentry_mock
 
 
 async def test_setup_entry(hass: HomeAssistant) -> None:
     """Test integration setup from entry."""
     entry = MockConfigEntry(
-        domain=DOMAIN,
-        data={CONF_DSN: "http://public@example.com/1", CONF_ENVIRONMENT: "production"},
+        domain=DOMAIN, data={CONF_DSN: DSN}, options={CONF_ENVIRONMENT: "production"}
     )
     entry.add_to_hass(hass)
 
@@ -44,277 +59,122 @@ async def test_setup_entry(hass: HomeAssistant) -> None:
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
 
-    # Test CONF_ENVIRONMENT is migrated to entry options
-    assert CONF_ENVIRONMENT not in entry.data
-    assert CONF_ENVIRONMENT in entry.options
-    assert entry.options[CONF_ENVIRONMENT] == "production"
-
-    assert sentry_logging_mock.call_count == 1
     sentry_logging_mock.assert_called_once_with(
         level=None, event_level=logging.ERROR, breadcrumb_level=logging.WARNING
     )
-
     assert sentry_aiohttp_mock.call_count == 1
     assert sentry_sqlalchemy_mock.call_count == 1
     assert sentry_mock.init.call_count == 1
 
     call_args = sentry_mock.init.call_args[1]
-    assert set(call_args) == {
-        "dsn",
-        "environment",
-        "integrations",
-        "release",
-        "before_send",
-        "data_collection",
+    assert call_args == {
+        "dsn": DSN,
+        "environment": "production",
+        "integrations": [
+            sentry_logging_mock.return_value,
+            sentry_aiohttp_mock.return_value,
+            sentry_sqlalchemy_mock.return_value,
+        ],
+        "release": current_version,
+        "data_collection": DATA_COLLECTION,
+        "before_send": call_args["before_send"],
+        "trace_propagation_targets": [],
     }
-    assert call_args["dsn"] == "http://public@example.com/1"
-    assert call_args["environment"] == "production"
-    assert call_args["integrations"] == [
-        sentry_logging_mock.return_value,
-        sentry_aiohttp_mock.return_value,
-        sentry_sqlalchemy_mock.return_value,
-    ]
-    assert call_args["release"] == current_version
-    assert call_args["before_send"]
-    assert call_args["data_collection"] == DATA_COLLECTION
+    assert isinstance(call_args["before_send"], SentryEventProcessor)
 
 
-async def test_setup_entry_with_tracing(hass: HomeAssistant) -> None:
+async def test_setup_entry_with_tracing(
+    hass: HomeAssistant, sentry_mock: MagicMock
+) -> None:
     """Test integration setup from entry with tracing enabled."""
     entry = MockConfigEntry(
         domain=DOMAIN,
-        data={CONF_DSN: "http://public@example.com/1"},
+        data={CONF_DSN: DSN},
         options={CONF_TRACING: True, CONF_TRACING_SAMPLE_RATE: 0.5},
     )
     entry.add_to_hass(hass)
 
-    with (
-        patch("homeassistant.components.sentry.AioHttpIntegration"),
-        patch("homeassistant.components.sentry.SqlalchemyIntegration"),
-        patch("homeassistant.components.sentry.LoggingIntegration"),
-        patch("homeassistant.components.sentry.sentry_sdk") as sentry_mock,
-    ):
-        assert await hass.config_entries.async_setup(entry.entry_id)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert sentry_mock.init.call_args[1]["traces_sample_rate"] == 0.5
+
+
+@pytest.mark.parametrize(
+    ("data", "options", "expected_options"),
+    [
+        pytest.param(
+            {CONF_DSN: DSN, CONF_ENVIRONMENT: "production"},
+            {},
+            {CONF_ENVIRONMENT: "production", CONF_EVENT_HANDLED: True},
+            id="environment_in_data",
+        ),
+        pytest.param(
+            {CONF_DSN: DSN, CONF_ENVIRONMENT: ""},
+            {CONF_EVENT_HANDLED: False},
+            {CONF_EVENT_HANDLED: True},
+            id="handled_events_disabled",
+        ),
+    ],
+)
+async def test_migrate_entry(
+    hass: HomeAssistant,
+    sentry_mock: MagicMock,
+    data: dict[str, Any],
+    options: dict[str, Any],
+    expected_options: dict[str, Any],
+) -> None:
+    """Test migration of config entry version 1.1."""
+    entry = MockConfigEntry(domain=DOMAIN, data=data, options=options)
+    entry.add_to_hass(hass)
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.minor_version == 2
+    assert entry.data == {CONF_DSN: DSN}
+    assert entry.options == expected_options
+
+
+async def test_migrate_future_version(
+    hass: HomeAssistant, sentry_mock: MagicMock
+) -> None:
+    """Test a config entry from a future version is not set up."""
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_DSN: DSN}, version=2)
+    entry.add_to_hass(hass)
+
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+
+    assert entry.state is ConfigEntryState.MIGRATION_ERROR
+    sentry_mock.init.assert_not_called()
+
+
+async def test_unload_entry(hass: HomeAssistant, sentry_mock: MagicMock) -> None:
+    """Test unloading flushes and closes the Sentry client."""
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_DSN: DSN}, minor_version=2)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.NOT_LOADED
+    sentry_mock.get_client.return_value.close.assert_called_once_with(2.0)
+
+
+async def test_component_loaded_updates_integrations(
+    hass: HomeAssistant, sentry_mock: MagicMock
+) -> None:
+    """Test integrations loaded after setup are added to events."""
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_DSN: DSN}, minor_version=2)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    processor: SentryEventProcessor = sentry_mock.init.call_args[1]["before_send"]
+
+    with patch.object(processor, "async_update_integrations") as update_mock:
+        hass.bus.async_fire("component_loaded", {"component": "puppies"})
         await hass.async_block_till_done()
 
-    call_args = sentry_mock.init.call_args[1]
-    assert set(call_args) == {
-        "dsn",
-        "environment",
-        "integrations",
-        "release",
-        "before_send",
-        "data_collection",
-        "traces_sample_rate",
-    }
-    assert call_args["traces_sample_rate"] == 0.5
-
-
-async def test_process_before_send(hass: HomeAssistant) -> None:
-    """Test regular use of the Sentry process before sending function."""
-    hass.config.components.add("puppies")
-    hass.config.components.add("a_integration")
-
-    # These should not show up in the result.
-    hass.config.components.add("puppies.light")
-    hass.config.components.add("auth")
-
-    result = process_before_send(
-        hass,
-        options={},
-        channel="test",
-        huuid="12345",
-        system_info={"installation_type": "pytest"},
-        custom_components=["ironing_robot", "fridge_opener"],
-        event={},
-        hint={},
-    )
-
-    assert result
-    assert result["tags"]
-    assert result["contexts"]
-    assert result["contexts"]
-
-    ha_context = result["contexts"]["Home Assistant"]
-    assert ha_context["channel"] == "test"
-    assert ha_context["custom_components"] == "fridge_opener\nironing_robot"
-    assert ha_context["integrations"] == "a_integration\npuppies"
-
-    tags = result["tags"]
-    assert tags["channel"] == "test"
-    assert tags["uuid"] == "12345"
-    assert tags["installation_type"] == "pytest"
-
-    user = result["user"]
-    assert user["id"] == "12345"
-
-
-async def test_event_with_platform_context(hass: HomeAssistant) -> None:
-    """Test extraction of platform context information during Sentry events."""
-
-    current_platform_mock = Mock()
-    current_platform_mock.get().platform_name = "hue"
-    current_platform_mock.get().domain = "light"
-
-    with patch(
-        "homeassistant.components.sentry.entity_platform.current_platform",
-        new=current_platform_mock,
-    ):
-        result = process_before_send(
-            hass,
-            options={},
-            channel="test",
-            huuid="12345",
-            system_info={"installation_type": "pytest"},
-            custom_components=["ironing_robot"],
-            event={},
-            hint={},
-        )
-
-    assert result
-    assert result["tags"]["integration"] == "hue"
-    assert result["tags"]["platform"] == "light"
-    assert result["tags"]["custom_component"] == "no"
-
-    current_platform_mock.get().platform_name = "ironing_robot"
-    current_platform_mock.get().domain = "switch"
-
-    with patch(
-        "homeassistant.components.sentry.entity_platform.current_platform",
-        new=current_platform_mock,
-    ):
-        result = process_before_send(
-            hass,
-            options={CONF_EVENT_CUSTOM_COMPONENTS: True},
-            channel="test",
-            huuid="12345",
-            system_info={"installation_type": "pytest"},
-            custom_components=["ironing_robot"],
-            event={},
-            hint={},
-        )
-
-    assert result
-    assert result["tags"]["integration"] == "ironing_robot"
-    assert result["tags"]["platform"] == "switch"
-    assert result["tags"]["custom_component"] == "yes"
-
-
-@pytest.mark.parametrize(
-    ("logger", "tags"),
-    [
-        ("adguard", {"package": "adguard"}),
-        (
-            "homeassistant.components.hue.coordinator",
-            {"integration": "hue", "custom_component": "no"},
-        ),
-        (
-            "homeassistant.components.hue.light",
-            {"integration": "hue", "platform": "light", "custom_component": "no"},
-        ),
-        (
-            "homeassistant.components.ironing_robot.switch",
-            {
-                "integration": "ironing_robot",
-                "platform": "switch",
-                "custom_component": "yes",
-            },
-        ),
-        (
-            "homeassistant.components.ironing_robot",
-            {"integration": "ironing_robot", "custom_component": "yes"},
-        ),
-        ("homeassistant.helpers.network", {"helpers": "network"}),
-        ("tuyapi.test", {"package": "tuyapi"}),
-    ],
-)
-async def test_logger_event_extraction(hass: HomeAssistant, logger, tags) -> None:
-    """Test extraction of information from Sentry logger events."""
-
-    result = process_before_send(
-        hass,
-        options={
-            CONF_EVENT_CUSTOM_COMPONENTS: True,
-            CONF_EVENT_THIRD_PARTY_PACKAGES: True,
-        },
-        channel="test",
-        huuid="12345",
-        system_info={"installation_type": "pytest"},
-        custom_components=["ironing_robot"],
-        event={"logger": logger},
-        hint={},
-    )
-
-    assert result
-    assert result["tags"] == {
-        "channel": "test",
-        "uuid": "12345",
-        "installation_type": "pytest",
-        **tags,
-    }
-
-
-@pytest.mark.parametrize(
-    ("logger", "options", "event"),
-    [
-        ("adguard", {CONF_EVENT_THIRD_PARTY_PACKAGES: True}, True),
-        ("adguard", {CONF_EVENT_THIRD_PARTY_PACKAGES: False}, False),
-        (
-            "homeassistant.components.ironing_robot.switch",
-            {CONF_EVENT_CUSTOM_COMPONENTS: True},
-            True,
-        ),
-        (
-            "homeassistant.components.ironing_robot.switch",
-            {CONF_EVENT_CUSTOM_COMPONENTS: False},
-            False,
-        ),
-    ],
-)
-async def test_filter_log_events(hass: HomeAssistant, logger, options, event) -> None:
-    """Test filtering of events based on configuration options."""
-    result = process_before_send(
-        hass,
-        options=options,
-        channel="test",
-        huuid="12345",
-        system_info={"installation_type": "pytest"},
-        custom_components=["ironing_robot"],
-        event={"logger": logger},
-        hint={},
-    )
-
-    if event:
-        assert result
-    else:
-        assert result is None
-
-
-@pytest.mark.parametrize(
-    ("handled", "options", "event"),
-    [
-        ("yes", {CONF_EVENT_HANDLED: True}, True),
-        ("yes", {CONF_EVENT_HANDLED: False}, False),
-        ("no", {CONF_EVENT_HANDLED: False}, True),
-        ("no", {CONF_EVENT_HANDLED: True}, True),
-    ],
-)
-async def test_filter_handled_events(
-    hass: HomeAssistant, handled, options, event
-) -> None:
-    """Tests filtering of handled events based on configuration options."""
-    result = process_before_send(
-        hass,
-        options=options,
-        channel="test",
-        huuid="12345",
-        system_info={"installation_type": "pytest"},
-        custom_components=[],
-        event={"tags": {"handled": handled}},
-        hint={},
-    )
-
-    if event:
-        assert result
-    else:
-        assert result is None
+    update_mock.assert_called_once_with()

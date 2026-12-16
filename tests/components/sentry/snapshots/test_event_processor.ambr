@@ -1,0 +1,39 @@
+# serializer version: 1
+# name: test_enriched_custom_integration_event[home_assistant]
+  dict({
+    'channel': 'test',
+    'custom_components': 'ironing_robot@1.2.3',
+    'installation_type': 'pytest',
+    'integrations': '''
+      hue
+      ironing_robot
+      recorder
+    ''',
+  })
+# ---
+# name: test_enriched_custom_integration_event[integration]
+  dict({
+    'codeowners': list([
+      '@robot',
+    ]),
+    'custom': True,
+    'documentation': None,
+    'domain': 'ironing_robot',
+    'integration_type': 'hub',
+    'issue_tracker': 'https://example.com/issues',
+    'name': 'ironing_robot',
+    'quality_scale': 'custom',
+    'version': '1.2.3',
+  })
+# ---
+# name: test_enriched_custom_integration_event[tags]
+  dict({
+    'channel': 'test',
+    'custom_component': 'yes',
+    'installation_type': 'pytest',
+    'integration': 'ironing_robot',
+    'integration_version': '1.2.3',
+    'platform': 'switch',
+    'uuid': '12345',
+  })
+# ---

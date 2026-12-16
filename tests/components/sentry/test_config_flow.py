@@ -7,6 +7,7 @@ from pytest_homeassistant.common import MockConfigEntry
 from sentry_sdk.utils import BadDsn
 
 from homeassistant.components.sentry.const import (
+    CONF_CUSTOM_INTEGRATION_RELEASE,
     CONF_ENVIRONMENT,
     CONF_EVENT_CUSTOM_COMPONENTS,
     CONF_EVENT_HANDLED,
@@ -135,40 +136,51 @@ async def test_options_flow(hass: HomeAssistant) -> None:
     entry = MockConfigEntry(
         domain=DOMAIN,
         data={"dsn": "http://public@sentry.local/1"},
+        minor_version=2,
     )
     entry.add_to_hass(hass)
 
-    with patch("homeassistant.components.sentry.async_setup_entry", return_value=None):
+    with (
+        patch(
+            "homeassistant.components.sentry.async_setup_entry", return_value=None
+        ) as mock_setup_entry,
+        patch("homeassistant.components.sentry.async_unload_entry", return_value=None),
+    ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
 
-    result = await hass.config_entries.options.async_init(entry.entry_id)
+        result = await hass.config_entries.options.async_init(entry.entry_id)
 
-    assert result.get("type") is FlowResultType.FORM
-    assert result.get("step_id") == "init"
+        assert result.get("type") is FlowResultType.FORM
+        assert result.get("step_id") == "init"
 
-    result = await hass.config_entries.options.async_configure(
-        result["flow_id"],
-        user_input={
-            CONF_ENVIRONMENT: "Test",
-            CONF_EVENT_CUSTOM_COMPONENTS: True,
-            CONF_EVENT_HANDLED: True,
-            CONF_EVENT_THIRD_PARTY_PACKAGES: True,
-            CONF_LOGGING_EVENT_LEVEL: logging.DEBUG,
-            CONF_LOGGING_LEVEL: logging.DEBUG,
-            CONF_TRACING: True,
-            CONF_TRACING_SAMPLE_RATE: 0.5,
-        },
-    )
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            user_input={
+                CONF_CUSTOM_INTEGRATION_RELEASE: False,
+                CONF_ENVIRONMENT: "Test",
+                CONF_EVENT_CUSTOM_COMPONENTS: True,
+                CONF_EVENT_HANDLED: False,
+                CONF_EVENT_THIRD_PARTY_PACKAGES: True,
+                CONF_LOGGING_EVENT_LEVEL: logging.DEBUG,
+                CONF_LOGGING_LEVEL: logging.DEBUG,
+                CONF_TRACING: True,
+                CONF_TRACING_SAMPLE_RATE: 0.5,
+            },
+        )
+        await hass.async_block_till_done()
 
     assert result.get("type") is FlowResultType.CREATE_ENTRY
     assert result.get("data") == {
+        CONF_CUSTOM_INTEGRATION_RELEASE: False,
         CONF_ENVIRONMENT: "Test",
         CONF_EVENT_CUSTOM_COMPONENTS: True,
-        CONF_EVENT_HANDLED: True,
+        CONF_EVENT_HANDLED: False,
         CONF_EVENT_THIRD_PARTY_PACKAGES: True,
         CONF_LOGGING_EVENT_LEVEL: logging.DEBUG,
         CONF_LOGGING_LEVEL: logging.DEBUG,
         CONF_TRACING: True,
         CONF_TRACING_SAMPLE_RATE: 0.5,
     }
+    # Changed options reload the entry
+    assert len(mock_setup_entry.mock_calls) == 2

@@ -16,6 +16,7 @@
     "step": {
       "init": {
         "data": {
+          "custom_integration_release": "Report custom integration errors under the integration's own release",
           "environment": "Optional name of the environment.",
           "event_custom_components": "Send events from custom components",
           "event_handled": "Send handled events",
