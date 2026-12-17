@@ -1,0 +1,32 @@
+# serializer version: 1
+# name: test_diagnostics
+  dict({
+    'custom_integrations': list([
+    ]),
+    'dropped_envelopes': dict({
+      'status_429': 1,
+    }),
+    'entry': dict({
+      'data': dict({
+        'dsn': '**REDACTED**',
+      }),
+      'options': dict({
+        'environment': 'test',
+      }),
+    }),
+    'manifest_loggers': dict({
+    }),
+    'preview_features': list([
+    ]),
+    'processed': dict({
+    }),
+    'sdk': dict({
+      'active': True,
+      'integrations': list([
+        'aiohttp',
+        'logging',
+      ]),
+      'version': '3.1.0',
+    }),
+  })
+# ---

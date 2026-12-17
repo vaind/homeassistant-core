@@ -1,5 +1,6 @@
 """Tests for the Sentry event processor."""
 
+from collections.abc import Callable
 import os
 import sys
 from types import TracebackType
@@ -23,6 +24,7 @@ from homeassistant.components.sentry.event_processor import SentryEventProcessor
 from homeassistant.config_entries import current_entry
 from homeassistant.const import __version__ as current_version
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import frame
 from homeassistant.helpers.trace import trace_id_cv
 from homeassistant.setup import current_setup_group
 
@@ -482,6 +484,161 @@ def test_log_automation_trace(processor: SentryEventProcessor) -> None:
     assert result["attributes"]["trace_run_id"] == "abc123"
 
 
+def _call_from(filename: str, func: Callable[[], Any]) -> Any:
+    """Call a function from a frame that appears to be in the given file."""
+    namespace: dict[str, Any] = {"func": func}
+    exec(compile("def caller():\n    return func()\n", filename, "exec"), namespace)  # noqa: S102
+    return namespace["caller"]()
+
+
+def test_message_attributed_from_stack(
+    processor: SentryEventProcessor, custom_path: str
+) -> None:
+    """Test a message without exception is attributed from the logging stack."""
+    result = _call_from(
+        os.path.join(custom_path, "ironing_robot", "sensor.py"),
+        lambda: processor({"logger": "homeassistant.helpers.entity"}, {}),
+    )
+
+    assert result is not None
+    assert result["tags"]["integration"] == "ironing_robot"
+    assert result["tags"]["platform"] == "sensor"
+    assert "fingerprint" not in result
+
+
+def test_message_stack_skips_sentry(processor: SentryEventProcessor) -> None:
+    """Test the Sentry integration's own frames are not used for attribution."""
+    result = _call_from(
+        os.path.join(ha_components.__path__[0], "sentry", "__init__.py"),
+        lambda: processor({"logger": "homeassistant.helpers.entity"}, {}),
+    )
+
+    assert result is not None
+    assert "integration" not in result["tags"]
+
+
+def _misuse_event(logger: str, message: str) -> dict[str, Any]:
+    return {"logger": logger, "logentry": {"message": message, "formatted": message}}
+
+
+@pytest.mark.parametrize(
+    ("logger", "message", "tags"),
+    [
+        pytest.param(
+            "homeassistant.helpers.frame",
+            "Detected that integration 'hue' calls async_publish with qos=None. "
+            "Please report it",
+            {"integration": "hue", "custom_component": "no"},
+            id="frame_core",
+        ),
+        pytest.param(
+            "homeassistant.helpers.frame",
+            "Detected that custom integration 'ironing_robot' calls hass.add_job "
+            "from a thread at custom_components/ironing_robot/switch.py, line 1",
+            {
+                "integration": "ironing_robot",
+                "custom_component": "yes",
+                "integration_version": "1.2.3",
+            },
+            id="frame_custom",
+        ),
+        pytest.param(
+            "homeassistant.util.loop",
+            "Detected blocking call to open with args ('x',) inside the event "
+            "loop by integration 'hue' at homeassistant/components/hue/light.py",
+            {"integration": "hue", "custom_component": "no"},
+            id="loop",
+        ),
+    ],
+)
+def test_misuse_attributed_from_message(
+    processor: SentryEventProcessor,
+    logger: str,
+    message: str,
+    tags: dict[str, str],
+) -> None:
+    """Test misuse reports blame the integration the helper named.
+
+    The report is logged from the integration it excluded, which is on the
+    stack, like a core integration calling mqtt wrongly.
+    """
+    result = _call_from(
+        _core_file("recorder.core"),
+        lambda: processor(_misuse_event(logger, message), {}),
+    )
+    log = processor.process_log(
+        {"body": message, "attributes": {"logger.name": logger}},
+        {},  # type: ignore[typeddict-item]
+    )
+
+    assert result is not None
+    assert {**BASE_TAGS, **tags}.items() <= result["tags"].items()
+    # Misuse reports are grouped per integration
+    assert result["fingerprint"] == ["{{ default }}", tags["integration"]]
+    assert log is not None
+    assert log["attributes"]["integration"] == tags["integration"]
+
+
+def test_misuse_without_integration(processor: SentryEventProcessor) -> None:
+    """Test a misuse report naming no integration is not blamed on the stack."""
+    result = _call_from(
+        _core_file("hue.light"),
+        lambda: processor(
+            _misuse_event(
+                "homeassistant.helpers.frame",
+                "Detected code that calls hass.add_job from a thread",
+            ),
+            {},
+        ),
+    )
+
+    assert result is not None
+    assert "integration" not in result["tags"]
+    assert result["tags"]["helpers"] == "frame"
+    assert "fingerprint" not in result
+
+
+def test_preview_features_context(processor: SentryEventProcessor) -> None:
+    """Test enabled Labs preview features are sent as feature flags."""
+    processor.preview_features = frozenset(
+        {("frontend", "winter_mode"), ("camera", "two_way_audio")}
+    )
+
+    result = processor({}, {})
+
+    assert result is not None
+    assert result["contexts"]["flags"] == {
+        "values": [
+            {"flag": "labs.camera.two_way_audio", "result": True},
+            {"flag": "labs.frontend.winter_mode", "result": True},
+        ]
+    }
+
+
+def test_stats_and_diagnostics(
+    processor: SentryEventProcessor,
+    options: dict[str, Any],
+    snapshot: SnapshotAssertion,
+) -> None:
+    """Test processed events and logs are counted."""
+    processor({"logger": "tuyapi"}, {})
+    processor({"logger": "homeassistant.components.hue"}, {})
+    processor.process_log(_log("tuyapi"), {})
+    processor.process_log(_log("homeassistant.components.hue"), {})
+    options[CONF_EVENT_CUSTOM_COMPONENTS] = False
+    processor({"logger": "custom_components.ironing_robot"}, {})
+    processor.preview_features = frozenset({("frontend", "winter_mode")})
+
+    assert processor.stats == {
+        "events_sent": 1,
+        "events_dropped_third_party_package": 1,
+        "events_dropped_custom_integration": 1,
+        "logs_sent": 1,
+        "logs_dropped_third_party_package": 1,
+    }
+    assert processor.as_diagnostics() == snapshot
+
+
 def test_platform_only_custom_integration(
     hass: HomeAssistant, processor: SentryEventProcessor, options: dict[str, Any]
 ) -> None:
@@ -587,3 +744,72 @@ def test_no_integration_metadata(processor: SentryEventProcessor, domain: str) -
     assert result["tags"]["integration"] == domain
     assert result["tags"]["custom_component"] == "no"
     assert "Integration" not in result["contexts"]
+
+
+@pytest.mark.parametrize(
+    ("logger", "integration"),
+    [
+        pytest.param("homeassistant.components.automation", "automation", id="core"),
+        pytest.param("homeassistant.helpers.template", "hue", id="helper"),
+    ],
+)
+def test_message_not_blamed_on_callers(
+    processor: SentryEventProcessor,
+    options: dict[str, Any],
+    custom_path: str,
+    logger: str,
+    integration: str,
+) -> None:
+    """Test a message is not blamed on a custom integration higher up the stack.
+
+    Like a core listener logging an error while a custom sensor sets a state.
+    """
+    options[CONF_EVENT_CUSTOM_COMPONENTS] = False
+
+    result = _call_from(
+        os.path.join(custom_path, "ironing_robot", "sensor.py"),
+        lambda: _call_from(
+            _core_file("hue.light"), lambda: processor({"logger": logger}, {})
+        ),
+    )
+
+    assert result is not None
+    assert result["tags"]["integration"] == integration
+    assert result["tags"]["custom_component"] == "no"
+
+
+async def test_wrong_thread_report(
+    hass: HomeAssistant,
+    processor: SentryEventProcessor,
+    custom_path: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test a wrong thread report, logged from the event loop, is attributed."""
+    integration_frame = frame.IntegrationFrame(
+        custom_integration=True,
+        integration="ironing_robot",
+        module="custom_components.ironing_robot.switch",
+        relative_filename="custom_components/ironing_robot/switch.py",
+        frame=sys._getframe(),
+    )
+    with (
+        patch(
+            "homeassistant.helpers.frame.get_integration_frame",
+            return_value=integration_frame,
+        ),
+        # Logged, then raised in the calling thread
+        pytest.raises(RuntimeError),
+    ):
+        await hass.async_add_executor_job(
+            frame.report_non_thread_safe_operation, "hass.async_create_task"
+        )
+    (record,) = [r for r in caplog.records if r.name == "homeassistant.helpers.frame"]
+    message = record.getMessage()
+
+    # The SDK processes the event in the event loop, away from the caller
+    result = processor(_misuse_event(record.name, message), {})
+
+    assert result is not None
+    assert result["tags"]["integration"] == "ironing_robot"
+    assert result["tags"]["custom_component"] == "yes"
+    assert result["fingerprint"] == ["{{ default }}", "ironing_robot"]

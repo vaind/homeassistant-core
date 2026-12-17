@@ -5,11 +5,23 @@
       "unknown": "[%key:common::config_flow::error::unknown%]"
     },
     "step": {
+      "reconfigure": {
+        "data": {
+          "dsn": "[%key:component::sentry::config::step::user::data::dsn%]"
+        },
+        "description": "Change the DSN that Home Assistant sends events to."
+      },
       "user": {
         "data": {
           "dsn": "Sentry DSN"
         }
       }
+    }
+  },
+  "issues": {
+    "dsn_rejected": {
+      "description": "Sentry answers that the DSN Home Assistant sends events to is not valid, so no events reach Sentry. The project or its client key may have been deleted or disabled.\n\nCopy the DSN from the client keys settings of your Sentry project, then reconfigure the Sentry integration with it.",
+      "title": "Sentry rejects the configured DSN"
     }
   },
   "options": {
@@ -19,6 +31,7 @@
           "custom_integration_release": "Report custom integration errors under the integration's own release",
           "environment": "Optional name of the environment.",
           "event_custom_components": "Send events from custom components",
+          "event_misuse": "Send warnings about integrations misusing Home Assistant, like blocking calls in the event loop",
           "event_third_party_packages": "Send events from third-party packages",
           "logging_event_level": "The log level Sentry will register an event for",
           "logging_level": "The log level Sentry will record events as breadcrumbs for",
@@ -26,6 +39,9 @@
           "logs_level": "The log level Sentry will send log messages for",
           "tracing": "Enable performance tracing",
           "tracing_sample_rate": "Tracing sample rate; between 0.0 and 1.0 (1.0 = 100%)"
+        },
+        "data_description": {
+          "event_misuse": "Reports about custom integrations are only sent when events from custom components are sent too."
         }
       }
     }
