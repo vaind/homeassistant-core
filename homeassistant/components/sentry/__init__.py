@@ -138,6 +138,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
     @callback
     def _async_started(_: HomeAssistant) -> None:
+        # Platforms set up from YAML fire no component loaded event
+        processor.async_update_integrations()
         hass.async_create_task(_async_update_system_info())
         entry.async_on_unload(
             async_track_time_interval(

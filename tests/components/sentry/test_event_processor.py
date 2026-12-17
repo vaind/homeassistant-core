@@ -404,3 +404,71 @@ def test_integrations_refresh(
     assert result["contexts"]["Home Assistant"]["integrations"] == (
         "hue\nironing_robot\npuppies\nrecorder"
     )
+
+
+def test_platform_only_custom_integration(
+    hass: HomeAssistant, processor: SentryEventProcessor, options: dict[str, Any]
+) -> None:
+    """Test a custom integration only set up as a platform is known as custom."""
+    mock_integration(
+        hass, MockModule("yaml_lamp", partial_manifest={"version": "0.1"}), False
+    )
+    hass.config.components.add("yaml_lamp.light")
+    processor.async_update_integrations()
+
+    with patch(
+        "homeassistant.components.sentry.event_processor.entity_platform.current_platform"
+    ) as current_platform:
+        current_platform.get.return_value = Mock(
+            platform_name="yaml_lamp", domain="light"
+        )
+        result = processor({}, {})
+        options[CONF_EVENT_CUSTOM_COMPONENTS] = False
+        dropped = processor({}, {})
+
+    assert result is not None
+    assert result["tags"]["custom_component"] == "yes"
+    assert result["release"] == "yaml_lamp@0.1"
+    assert dropped is None
+
+
+@pytest.mark.parametrize(
+    ("modules", "expected"),
+    [
+        pytest.param(
+            [("zerproc", True), ("kulersky", True)], None, id="shared_built_in"
+        ),
+        pytest.param([("evil_twin", False)], "bluetooth", id="custom_shadows"),
+        pytest.param(
+            [("evil_twin", False), ("other_twin", False)],
+            "bluetooth",
+            id="customs_shadow",
+        ),
+    ],
+)
+def test_shared_logger(
+    hass: HomeAssistant,
+    processor: SentryEventProcessor,
+    options: dict[str, Any],
+    modules: list[tuple[str, bool]],
+    expected: str | None,
+) -> None:
+    """Test libraries declared by several integrations are attributed safely."""
+    options[CONF_EVENT_THIRD_PARTY_PACKAGES] = True
+    for domain, built_in in (("bluetooth", True), *modules):
+        mock_integration(
+            hass,
+            MockModule(
+                domain, partial_manifest={"version": "1.0", "loggers": ["bleak"]}
+            ),
+            built_in,
+        )
+        hass.config.components.add(domain)
+    if expected is None:
+        hass.config.components.remove("bluetooth")
+    processor.async_update_integrations()
+
+    result = processor({"logger": "bleak.backends"}, {})
+
+    assert result is not None
+    assert result["tags"].get("integration") == expected
