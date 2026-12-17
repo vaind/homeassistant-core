@@ -496,25 +496,104 @@ def test_message_attributed_from_stack(
     """Test a message without exception is attributed from the logging stack."""
     result = _call_from(
         os.path.join(custom_path, "ironing_robot", "sensor.py"),
-        lambda: processor({"logger": "homeassistant.helpers.frame"}, {}),
+        lambda: processor({"logger": "homeassistant.helpers.entity"}, {}),
     )
 
     assert result is not None
     assert result["tags"]["integration"] == "ironing_robot"
     assert result["tags"]["platform"] == "sensor"
-    # Misuse reports are grouped per integration
-    assert result["fingerprint"] == ["{{ default }}", "ironing_robot"]
+    assert "fingerprint" not in result
 
 
 def test_message_stack_skips_sentry(processor: SentryEventProcessor) -> None:
     """Test the Sentry integration's own frames are not used for attribution."""
     result = _call_from(
         os.path.join(ha_components.__path__[0], "sentry", "__init__.py"),
-        lambda: processor({"logger": "homeassistant.helpers.frame"}, {}),
+        lambda: processor({"logger": "homeassistant.helpers.entity"}, {}),
     )
 
     assert result is not None
     assert "integration" not in result["tags"]
+
+
+def _misuse_event(logger: str, message: str) -> dict[str, Any]:
+    return {"logger": logger, "logentry": {"message": message, "formatted": message}}
+
+
+@pytest.mark.parametrize(
+    ("logger", "message", "tags"),
+    [
+        pytest.param(
+            "homeassistant.helpers.frame",
+            "Detected that integration 'hue' calls async_publish with qos=None. "
+            "Please report it",
+            {"integration": "hue", "custom_component": "no"},
+            id="frame_core",
+        ),
+        pytest.param(
+            "homeassistant.helpers.frame",
+            "Detected that custom integration 'ironing_robot' calls hass.add_job "
+            "from a thread at custom_components/ironing_robot/switch.py, line 1",
+            {
+                "integration": "ironing_robot",
+                "custom_component": "yes",
+                "integration_version": "1.2.3",
+            },
+            id="frame_custom",
+        ),
+        pytest.param(
+            "homeassistant.util.loop",
+            "Detected blocking call to open with args ('x',) inside the event "
+            "loop by integration 'hue' at homeassistant/components/hue/light.py",
+            {"integration": "hue", "custom_component": "no"},
+            id="loop",
+        ),
+    ],
+)
+def test_misuse_attributed_from_message(
+    processor: SentryEventProcessor,
+    logger: str,
+    message: str,
+    tags: dict[str, str],
+) -> None:
+    """Test misuse reports blame the integration the helper named.
+
+    The report is logged from the integration it excluded, which is on the
+    stack, like a core integration calling mqtt wrongly.
+    """
+    result = _call_from(
+        _core_file("recorder.core"),
+        lambda: processor(_misuse_event(logger, message), {}),
+    )
+    log = processor.process_log(
+        {"body": message, "attributes": {"logger.name": logger}},
+        {},  # type: ignore[typeddict-item]
+    )
+
+    assert result is not None
+    assert {**BASE_TAGS, **tags}.items() <= result["tags"].items()
+    # Misuse reports are grouped per integration
+    assert result["fingerprint"] == ["{{ default }}", tags["integration"]]
+    assert log is not None
+    assert log["attributes"]["integration"] == tags["integration"]
+
+
+def test_misuse_without_integration(processor: SentryEventProcessor) -> None:
+    """Test a misuse report naming no integration is not blamed on the stack."""
+    result = _call_from(
+        _core_file("hue.light"),
+        lambda: processor(
+            _misuse_event(
+                "homeassistant.helpers.frame",
+                "Detected code that calls hass.add_job from a thread",
+            ),
+            {},
+        ),
+    )
+
+    assert result is not None
+    assert "integration" not in result["tags"]
+    assert result["tags"]["helpers"] == "frame"
     assert "fingerprint" not in result
 
 
