@@ -24,6 +24,7 @@ from homeassistant.components.sentry.event_processor import SentryEventProcessor
 from homeassistant.config_entries import current_entry
 from homeassistant.const import __version__ as current_version
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import frame
 from homeassistant.helpers.trace import trace_id_cv
 from homeassistant.setup import current_setup_group
 
@@ -741,3 +742,111 @@ def test_shared_logger(
 
     assert result is not None
     assert result["tags"].get("integration") == expected
+
+
+def test_failed_custom_integration(
+    hass: HomeAssistant, processor: SentryEventProcessor, options: dict[str, Any]
+) -> None:
+    """Test a custom integration that failed to set up is known as custom."""
+    # Loaded by the loader, but never added to the components
+    mock_integration(
+        hass, MockModule("broken_lamp", partial_manifest={"version": "0.2"}), False
+    )
+
+    token = current_setup_group.set(("broken_lamp", None))
+    try:
+        result = processor({}, {})
+        options[CONF_EVENT_CUSTOM_COMPONENTS] = False
+        dropped = processor({}, {})
+    finally:
+        current_setup_group.reset(token)
+
+    assert result is not None
+    assert result["tags"]["custom_component"] == "yes"
+    assert result["tags"]["integration_version"] == "0.2"
+    assert result["release"] == "broken_lamp@0.2"
+    assert dropped is None
+
+
+@pytest.mark.parametrize("domain", ["auth", "not_loaded"])
+def test_no_integration_metadata(processor: SentryEventProcessor, domain: str) -> None:
+    """Test excluded and unknown integrations get no metadata."""
+    token = current_setup_group.set((domain, None))
+    try:
+        result = processor({}, {})
+    finally:
+        current_setup_group.reset(token)
+
+    assert result is not None
+    assert result["tags"]["integration"] == domain
+    assert result["tags"]["custom_component"] == "no"
+    assert "Integration" not in result["contexts"]
+
+
+@pytest.mark.parametrize(
+    ("logger", "integration"),
+    [
+        pytest.param("homeassistant.components.automation", "automation", id="core"),
+        pytest.param("homeassistant.helpers.template", "hue", id="helper"),
+    ],
+)
+def test_message_not_blamed_on_callers(
+    processor: SentryEventProcessor,
+    options: dict[str, Any],
+    custom_path: str,
+    logger: str,
+    integration: str,
+) -> None:
+    """Test a message is not blamed on a custom integration higher up the stack.
+
+    Like a core listener logging an error while a custom sensor sets a state.
+    """
+    options[CONF_EVENT_CUSTOM_COMPONENTS] = False
+
+    result = _call_from(
+        os.path.join(custom_path, "ironing_robot", "sensor.py"),
+        lambda: _call_from(
+            _core_file("hue.light"), lambda: processor({"logger": logger}, {})
+        ),
+    )
+
+    assert result is not None
+    assert result["tags"]["integration"] == integration
+    assert result["tags"]["custom_component"] == "no"
+
+
+async def test_wrong_thread_report(
+    hass: HomeAssistant,
+    processor: SentryEventProcessor,
+    custom_path: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test a wrong thread report, logged from the event loop, is attributed."""
+    integration_frame = frame.IntegrationFrame(
+        custom_integration=True,
+        integration="ironing_robot",
+        module="custom_components.ironing_robot.switch",
+        relative_filename="custom_components/ironing_robot/switch.py",
+        frame=sys._getframe(),
+    )
+    with (
+        patch(
+            "homeassistant.helpers.frame.get_integration_frame",
+            return_value=integration_frame,
+        ),
+        # Logged, then raised in the calling thread
+        pytest.raises(RuntimeError),
+    ):
+        await hass.async_add_executor_job(
+            frame.report_non_thread_safe_operation, "hass.async_create_task"
+        )
+    (record,) = [r for r in caplog.records if r.name == "homeassistant.helpers.frame"]
+    message = record.getMessage()
+
+    # The SDK processes the event in the event loop, away from the caller
+    result = processor(_misuse_event(record.name, message), {})
+
+    assert result is not None
+    assert result["tags"]["integration"] == "ironing_robot"
+    assert result["tags"]["custom_component"] == "yes"
+    assert result["fingerprint"] == ["{{ default }}", "ironing_robot"]

@@ -40,6 +40,9 @@
           "setup_metrics": "Send the time each integration took to set up at startup as Sentry metrics",
           "tracing": "Enable performance tracing",
           "tracing_sample_rate": "Tracing sample rate; between 0.0 and 1.0 (1.0 = 100%)"
+        },
+        "data_description": {
+          "event_misuse": "Reports about custom integrations are only sent when events from custom components are sent too."
         }
       }
     }

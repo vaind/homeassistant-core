@@ -202,6 +202,23 @@ class SentryEventProcessor:
             ),
         }
 
+    def _integration_info(self, domain: str) -> IntegrationInfo | None:
+        """Return the metadata of an integration.
+
+        An integration that failed to set up is not a loaded component, but
+        the loader knows it. Reading the loader cache is a single dictionary
+        lookup, which is safe from any thread.
+        """
+        if (info := self._integrations.get(domain)) is not None:
+            return info
+        if domain in EXCLUDED_INTEGRATIONS:
+            return None
+        try:
+            integration = async_get_loaded_integration(self._hass, domain)
+        except IntegrationNotLoaded:
+            return None
+        return IntegrationInfo.from_integration(integration)
+
     def __call__(self, event: Event, hint: Hint) -> Event | None:
         """Process an event before it is sent to Sentry."""
         logger = event.get("logger")
@@ -319,7 +336,7 @@ class SentryEventProcessor:
         info: IntegrationInfo | None = None
         release: str | None = None
         if source is not None:
-            info = self._integrations.get(source.domain)
+            info = self._integration_info(source.domain)
             custom = source.custom or (info is not None and not info.is_built_in)
             if custom and not options.get(CONF_EVENT_CUSTOM_COMPONENTS):
                 return DropReason.CUSTOM_INTEGRATION
@@ -346,9 +363,9 @@ class SentryEventProcessor:
     ) -> EventSource | None:
         """Find the integration responsible for an event.
 
-        Custom integrations are the least vetted code running in Home
-        Assistant, so when one is on the stack of the exception or emitted
-        the log record, the event is attributed to it. Otherwise the
+        For an exception, custom integrations are the least vetted code
+        running in Home Assistant, so when one is on the exception's stack or
+        emitted the log record, the event is attributed to it. Otherwise the
         innermost built-in integration frame wins, then the logger name and
         finally the setup or platform the event happened in.
         """
@@ -360,11 +377,19 @@ class SentryEventProcessor:
             if message and (match := _MISUSE_INTEGRATION.search(message)):
                 return EventSource(match[2], custom=match[1] is not None)
             return None
-        frames = (
-            self._traceback_sources(exc_info) if exc_info else self._stack_sources()
-        )
         logger_source = self._logger_source(logger)
+        if not exc_info:
+            # The logger names the module that logged the message. Code higher
+            # up the stack only led to it, so the stack is only used when the
+            # logger belongs to no integration, like a helper's, and then the
+            # innermost integration frame wins.
+            if logger_source is not None:
+                return logger_source
+            if stack := self._stack_sources():
+                return stack[0]
+            return _context_source()
 
+        frames = self._traceback_sources(exc_info)
         for source in frames:
             if source.custom:
                 return source
