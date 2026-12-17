@@ -1,0 +1,513 @@
+"""Tests for the Sentry event processor."""
+
+import os
+import sys
+from types import TracebackType
+from typing import Any
+from unittest.mock import Mock, patch
+
+import pytest
+from pytest_homeassistant.common import MockModule, mock_integration
+from sentry_sdk.utils import event_from_exception
+from syrupy.assertion import SnapshotAssertion
+from syrupy.filters import props
+
+from homeassistant import components as ha_components
+from homeassistant.components.sentry.const import (
+    CONF_CUSTOM_INTEGRATION_RELEASE,
+    CONF_EVENT_CUSTOM_COMPONENTS,
+    CONF_EVENT_THIRD_PARTY_PACKAGES,
+)
+from homeassistant.components.sentry.event_processor import SentryEventProcessor
+from homeassistant.config_entries import current_entry
+from homeassistant.const import __version__ as current_version
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.trace import trace_id_cv
+from homeassistant.setup import current_setup_group
+
+type ExcInfo = tuple[type[BaseException], BaseException, TracebackType]
+
+BASE_TAGS = {
+    "channel": "test",
+    "installation_type": "pytest",
+    "uuid": "12345",
+    "ha_version": current_version,
+}
+
+
+def _core_file(module: str) -> str:
+    return os.path.join(ha_components.__path__[0], *module.split(".")) + ".py"
+
+
+def _exc_info(*filenames: str) -> ExcInfo:
+    """Raise an exception through functions defined in the given files.
+
+    The first file is the outermost frame, the last one raises.
+    """
+    namespace: dict[str, Any] = {}
+    calls = [f"call_{index + 1}()" for index in range(len(filenames) - 1)]
+    calls.append("raise ValueError('boom')")
+    for index, (filename, body) in enumerate(zip(filenames, calls, strict=True)):
+        code = compile(f"def call_{index}():\n    {body}\n", filename, "exec")
+        exec(code, namespace)  # noqa: S102
+    try:
+        namespace["call_0"]()
+    except ValueError:
+        exc_info = sys.exc_info()
+    return exc_info  # type: ignore[return-value]
+
+
+def _logged_exception(
+    logger: str, exc_info: ExcInfo
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Create the event and hint the SDK creates for a logged exception."""
+    event, hint = event_from_exception(
+        exc_info, mechanism={"type": "logging", "handled": True}
+    )
+    event["logger"] = logger
+    return event, hint
+
+
+@pytest.fixture(name="options")
+def options_fixture() -> dict[str, Any]:
+    """Return the options of the processor, which tests can change."""
+    return {CONF_EVENT_CUSTOM_COMPONENTS: True}
+
+
+@pytest.fixture(name="processor")
+def processor_fixture(
+    hass: HomeAssistant, options: dict[str, Any]
+) -> SentryEventProcessor:
+    """Return a processor with core and custom integrations loaded."""
+    integrations = [
+        (MockModule("hue", partial_manifest={"loggers": ["aiohue"]}), True),
+        (MockModule("recorder"), True),
+        (MockModule("auth"), True),
+        (
+            MockModule(
+                "ironing_robot",
+                partial_manifest={
+                    "version": "1.2.3",
+                    "codeowners": ["@robot"],
+                    "issue_tracker": "https://example.com/issues",
+                    "loggers": ["pyironing"],
+                },
+            ),
+            False,
+        ),
+    ]
+    for module, built_in in integrations:
+        mock_integration(hass, module, built_in=built_in)
+        hass.config.components.add(module.DOMAIN)
+    hass.config.components.add("hue.light")
+    # Not loaded yet, so it has no metadata
+    hass.config.components.add("loading")
+
+    processor = SentryEventProcessor(
+        hass,
+        lambda: options,
+        channel="test",
+        huuid="12345",
+        system_info={"installation_type": "pytest"},
+    )
+    processor.async_update_integrations()
+    return processor
+
+
+@pytest.fixture(name="custom_path")
+def custom_path_fixture(hass: HomeAssistant) -> str:
+    """Return the custom integrations folder."""
+    return hass.config.path("custom_components")
+
+
+def test_enriched_custom_integration_event(
+    processor: SentryEventProcessor, custom_path: str, snapshot: SnapshotAssertion
+) -> None:
+    """Test a custom integration's event gets its own release and context."""
+    event, hint = _logged_exception(
+        "custom_components.ironing_robot.switch",
+        _exc_info(os.path.join(custom_path, "ironing_robot", "switch.py")),
+    )
+
+    result = processor(event, hint)
+
+    assert result is not None
+    assert result["release"] == "ironing_robot@1.2.3"
+    assert result["tags"]["ha_version"] == current_version
+    assert result["tags"] == snapshot(name="tags", exclude=props("ha_version"))
+    assert result["contexts"]["Integration"] == snapshot(name="integration")
+    assert result["contexts"]["Home Assistant"] == snapshot(
+        name="home_assistant", exclude=props("version")
+    )
+    assert result["contexts"]["Home Assistant"]["version"] == current_version
+    assert result["user"] == {"id": "12345"}
+
+
+@pytest.mark.parametrize(
+    ("logger", "files", "tags", "release"),
+    [
+        pytest.param(
+            "homeassistant.components.hue.light",
+            [],
+            {"integration": "hue", "platform": "light", "custom_component": "no"},
+            None,
+            id="core_logger_platform",
+        ),
+        pytest.param(
+            "homeassistant.components.hue.coordinator",
+            [],
+            {"integration": "hue", "custom_component": "no"},
+            None,
+            id="core_logger",
+        ),
+        pytest.param(
+            "custom_components.ironing_robot",
+            [],
+            {
+                "integration": "ironing_robot",
+                "custom_component": "yes",
+                "integration_version": "1.2.3",
+            },
+            "ironing_robot@1.2.3",
+            id="custom_logger",
+        ),
+        pytest.param(
+            "aiohue.v2.controllers",
+            [],
+            {"integration": "hue", "custom_component": "no"},
+            None,
+            id="manifest_logger_core",
+        ),
+        pytest.param(
+            "pyironing",
+            [],
+            {
+                "integration": "ironing_robot",
+                "custom_component": "yes",
+                "integration_version": "1.2.3",
+            },
+            "ironing_robot@1.2.3",
+            id="manifest_logger_custom",
+        ),
+        pytest.param(
+            "homeassistant.helpers.entity",
+            ["core:hue/light", "core:recorder/core"],
+            {"integration": "recorder", "custom_component": "no"},
+            None,
+            id="traceback_innermost_core",
+        ),
+        pytest.param(
+            "homeassistant.helpers.entity",
+            ["core:hue/light", "custom:ironing_robot/sensor", "core:recorder/core"],
+            {
+                "integration": "ironing_robot",
+                "platform": "sensor",
+                "custom_component": "yes",
+                "integration_version": "1.2.3",
+            },
+            "ironing_robot@1.2.3",
+            id="traceback_custom_wins",
+        ),
+        pytest.param(
+            "custom_components.ironing_robot",
+            ["core:recorder/core"],
+            {
+                "integration": "ironing_robot",
+                "custom_component": "yes",
+                "integration_version": "1.2.3",
+            },
+            "ironing_robot@1.2.3",
+            id="custom_logger_wins_over_core_traceback",
+        ),
+        pytest.param(
+            "homeassistant.helpers.network",
+            ["other:site-packages/yarl/_url"],
+            {"helpers": "network"},
+            None,
+            id="helper",
+        ),
+        pytest.param(
+            "homeassistant.core",
+            ["core:__init__"],
+            {},
+            None,
+            id="integrations_package",
+        ),
+        pytest.param(
+            "custom_components.",
+            [],
+            {"package": "custom_components"},
+            None,
+            id="malformed_logger",
+        ),
+        pytest.param(
+            "tuyapi.test",
+            [],
+            {"package": "tuyapi"},
+            None,
+            id="third_party",
+        ),
+    ],
+)
+def test_attribution(
+    processor: SentryEventProcessor,
+    options: dict[str, Any],
+    custom_path: str,
+    logger: str,
+    files: list[str],
+    tags: dict[str, str],
+    release: str | None,
+) -> None:
+    """Test events are attributed to the responsible integration."""
+    options[CONF_EVENT_THIRD_PARTY_PACKAGES] = True
+    roots = {
+        "core": ha_components.__path__[0],
+        "custom": custom_path,
+        "other": "/usr/lib/python3",
+    }
+    filenames = [
+        os.path.join(roots[root], *path.split("/")) + ".py"
+        for root, _, path in (file.partition(":") for file in files)
+    ] or [__file__]
+
+    result = processor(*_logged_exception(logger, _exc_info(*filenames)))
+
+    assert result is not None
+    assert result["tags"] == BASE_TAGS | tags
+    assert result.get("release") == release
+
+
+def test_no_custom_release(
+    processor: SentryEventProcessor, options: dict[str, Any]
+) -> None:
+    """Test custom integration events can keep the Home Assistant release."""
+    options[CONF_CUSTOM_INTEGRATION_RELEASE] = False
+
+    result = processor({"logger": "custom_components.ironing_robot"}, {})
+
+    assert result is not None
+    assert "release" not in result
+    assert result["tags"]["integration_version"] == "1.2.3"
+
+
+@pytest.mark.parametrize(
+    ("logger", "options", "sent"),
+    [
+        pytest.param("adguard", {CONF_EVENT_THIRD_PARTY_PACKAGES: True}, True),
+        pytest.param("adguard", {CONF_EVENT_THIRD_PARTY_PACKAGES: False}, False),
+        pytest.param("aiohue", {CONF_EVENT_THIRD_PARTY_PACKAGES: False}, True),
+        pytest.param(
+            "custom_components.ironing_robot.switch",
+            {CONF_EVENT_CUSTOM_COMPONENTS: True},
+            True,
+        ),
+        pytest.param(
+            "custom_components.ironing_robot.switch",
+            {CONF_EVENT_CUSTOM_COMPONENTS: False},
+            False,
+        ),
+        pytest.param(
+            "pyironing",
+            {
+                CONF_EVENT_CUSTOM_COMPONENTS: False,
+                CONF_EVENT_THIRD_PARTY_PACKAGES: True,
+            },
+            False,
+        ),
+    ],
+)
+def test_filter_log_events(
+    processor: SentryEventProcessor, logger: str, sent: bool
+) -> None:
+    """Test filtering of events based on configuration options."""
+    assert (processor({"logger": logger}, {}) is not None) is sent
+
+
+def test_handled_events_are_sent(processor: SentryEventProcessor) -> None:
+    """Test exceptions caught and logged are sent."""
+    event, hint = _logged_exception("homeassistant.components.hue", _exc_info(__file__))
+
+    assert processor(event, hint) is not None
+
+
+def test_platform_context(processor: SentryEventProcessor) -> None:
+    """Test attribution to the entity platform being set up."""
+    platform = Mock(platform_name="ironing_robot", domain="switch")
+
+    with patch(
+        "homeassistant.components.sentry.event_processor.entity_platform.current_platform"
+    ) as current_platform:
+        current_platform.get.return_value = platform
+        result = processor({}, {})
+
+    assert result is not None
+    assert result["tags"] == BASE_TAGS | {
+        "integration": "ironing_robot",
+        "platform": "switch",
+        "custom_component": "yes",
+        "integration_version": "1.2.3",
+    }
+    assert result["release"] == "ironing_robot@1.2.3"
+
+
+def test_config_entry_context(processor: SentryEventProcessor) -> None:
+    """Test attribution to the config entry being set up."""
+    token = current_entry.set(Mock(domain="hue"))
+    try:
+        result = processor({}, {})
+    finally:
+        current_entry.reset(token)
+
+    assert result is not None
+    assert result["tags"]["integration"] == "hue"
+
+
+def test_setup_context(processor: SentryEventProcessor) -> None:
+    """Test attribution to the integration being set up."""
+    token = current_setup_group.set(("recorder", None))
+    try:
+        result = processor({}, {})
+    finally:
+        current_setup_group.reset(token)
+
+    assert result is not None
+    assert result["tags"]["integration"] == "recorder"
+
+
+def test_automation_trace_context(processor: SentryEventProcessor) -> None:
+    """Test events in an automation run reference its trace."""
+    token = trace_id_cv.set(("automation.wake_up", "abc123"))
+    try:
+        result = processor({}, {})
+    finally:
+        trace_id_cv.reset(token)
+
+    assert result is not None
+    assert result["tags"]["trace_item"] == "automation.wake_up"
+    assert result["contexts"]["Trace"] == {
+        "item": "automation.wake_up",
+        "run_id": "abc123",
+    }
+
+
+def test_integrations_refresh(
+    hass: HomeAssistant, processor: SentryEventProcessor
+) -> None:
+    """Test integrations loaded later are picked up."""
+    mock_integration(hass, MockModule("puppies"))
+    hass.config.components.add("puppies")
+
+    processor.async_update_integrations()
+    result = processor({}, {})
+
+    assert result is not None
+    assert result["contexts"]["Home Assistant"]["integrations"] == (
+        "hue\nironing_robot\npuppies\nrecorder"
+    )
+
+
+def test_platform_only_custom_integration(
+    hass: HomeAssistant, processor: SentryEventProcessor, options: dict[str, Any]
+) -> None:
+    """Test a custom integration only set up as a platform is known as custom."""
+    mock_integration(
+        hass, MockModule("yaml_lamp", partial_manifest={"version": "0.1"}), False
+    )
+    hass.config.components.add("yaml_lamp.light")
+    processor.async_update_integrations()
+
+    with patch(
+        "homeassistant.components.sentry.event_processor.entity_platform.current_platform"
+    ) as current_platform:
+        current_platform.get.return_value = Mock(
+            platform_name="yaml_lamp", domain="light"
+        )
+        result = processor({}, {})
+        options[CONF_EVENT_CUSTOM_COMPONENTS] = False
+        dropped = processor({}, {})
+
+    assert result is not None
+    assert result["tags"]["custom_component"] == "yes"
+    assert result["release"] == "yaml_lamp@0.1"
+    assert dropped is None
+
+
+@pytest.mark.parametrize(
+    ("modules", "expected"),
+    [
+        pytest.param(
+            [("zerproc", True), ("kulersky", True)], None, id="shared_built_in"
+        ),
+        pytest.param([("evil_twin", False)], "bluetooth", id="custom_shadows"),
+        pytest.param(
+            [("evil_twin", False), ("other_twin", False)],
+            "bluetooth",
+            id="customs_shadow",
+        ),
+    ],
+)
+def test_shared_logger(
+    hass: HomeAssistant,
+    processor: SentryEventProcessor,
+    options: dict[str, Any],
+    modules: list[tuple[str, bool]],
+    expected: str | None,
+) -> None:
+    """Test libraries declared by several integrations are attributed safely."""
+    options[CONF_EVENT_THIRD_PARTY_PACKAGES] = True
+    for domain, built_in in (("bluetooth", True), *modules):
+        mock_integration(
+            hass,
+            MockModule(
+                domain, partial_manifest={"version": "1.0", "loggers": ["bleak"]}
+            ),
+            built_in,
+        )
+        hass.config.components.add(domain)
+    if expected is None:
+        hass.config.components.remove("bluetooth")
+    processor.async_update_integrations()
+
+    result = processor({"logger": "bleak.backends"}, {})
+
+    assert result is not None
+    assert result["tags"].get("integration") == expected
+
+
+def test_failed_custom_integration(
+    hass: HomeAssistant, processor: SentryEventProcessor, options: dict[str, Any]
+) -> None:
+    """Test a custom integration that failed to set up is known as custom."""
+    # Loaded by the loader, but never added to the components
+    mock_integration(
+        hass, MockModule("broken_lamp", partial_manifest={"version": "0.2"}), False
+    )
+
+    token = current_setup_group.set(("broken_lamp", None))
+    try:
+        result = processor({}, {})
+        options[CONF_EVENT_CUSTOM_COMPONENTS] = False
+        dropped = processor({}, {})
+    finally:
+        current_setup_group.reset(token)
+
+    assert result is not None
+    assert result["tags"]["custom_component"] == "yes"
+    assert result["tags"]["integration_version"] == "0.2"
+    assert result["release"] == "broken_lamp@0.2"
+    assert dropped is None
+
+
+@pytest.mark.parametrize("domain", ["auth", "not_loaded"])
+def test_no_integration_metadata(processor: SentryEventProcessor, domain: str) -> None:
+    """Test excluded and unknown integrations get no metadata."""
+    token = current_setup_group.set((domain, None))
+    try:
+        result = processor({}, {})
+    finally:
+        current_setup_group.reset(token)
+
+    assert result is not None
+    assert result["tags"]["integration"] == domain
+    assert result["tags"]["custom_component"] == "no"
+    assert "Integration" not in result["contexts"]

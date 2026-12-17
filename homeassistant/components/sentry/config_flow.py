@@ -10,20 +10,21 @@ from homeassistant.config_entries import (
     ConfigEntry,
     ConfigFlow,
     ConfigFlowResult,
-    OptionsFlow,
+    OptionsFlowWithReload,
 )
 from homeassistant.core import DOMAIN as HOMEASSISTANT_DOMAIN, callback
 
 from .const import (
+    CONF_CUSTOM_INTEGRATION_RELEASE,
     CONF_DSN,
     CONF_ENVIRONMENT,
     CONF_EVENT_CUSTOM_COMPONENTS,
-    CONF_EVENT_HANDLED,
     CONF_EVENT_THIRD_PARTY_PACKAGES,
     CONF_LOGGING_EVENT_LEVEL,
     CONF_LOGGING_LEVEL,
     CONF_TRACING,
     CONF_TRACING_SAMPLE_RATE,
+    DEFAULT_CUSTOM_INTEGRATION_RELEASE,
     DEFAULT_LOGGING_EVENT_LEVEL,
     DEFAULT_LOGGING_LEVEL,
     DEFAULT_TRACING_SAMPLE_RATE,
@@ -40,6 +41,7 @@ class SentryConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle a Sentry config flow."""
 
     VERSION = 1
+    MINOR_VERSION = 2
 
     @staticmethod
     @callback
@@ -78,7 +80,7 @@ class SentryConfigFlow(ConfigFlow, domain=DOMAIN):
         )
 
 
-class SentryOptionsFlow(OptionsFlow):
+class SentryOptionsFlow(OptionsFlowWithReload):
     """Handle Sentry options."""
 
     async def async_step_init(
@@ -109,15 +111,16 @@ class SentryOptionsFlow(OptionsFlow):
                         default=self.config_entry.options.get(CONF_ENVIRONMENT),
                     ): str,
                     probatio.Optional(
-                        CONF_EVENT_HANDLED,
-                        default=self.config_entry.options.get(
-                            CONF_EVENT_HANDLED, False
-                        ),
-                    ): bool,
-                    probatio.Optional(
                         CONF_EVENT_CUSTOM_COMPONENTS,
                         default=self.config_entry.options.get(
                             CONF_EVENT_CUSTOM_COMPONENTS, False
+                        ),
+                    ): bool,
+                    probatio.Optional(
+                        CONF_CUSTOM_INTEGRATION_RELEASE,
+                        default=self.config_entry.options.get(
+                            CONF_CUSTOM_INTEGRATION_RELEASE,
+                            DEFAULT_CUSTOM_INTEGRATION_RELEASE,
                         ),
                     ): bool,
                     probatio.Optional(
