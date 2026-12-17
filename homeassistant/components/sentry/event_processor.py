@@ -1,10 +1,11 @@
 """Enrich and filter Sentry events with Home Assistant context."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 import os
+import re
 import sys
 from types import FrameType, TracebackType
 from typing import Any
@@ -35,6 +36,11 @@ from .const import (
     DOMAIN,
     MISUSE_LOGGERS,
 )
+
+# How the misuse loggers name the integration they report, for example
+# "Detected that custom integration 'my_lamp' calls ..." or "Detected blocking
+# call to open ... inside the event loop by integration 'hue' at ..."
+_MISUSE_INTEGRATION = re.compile(r"\b(custom )?integration '([a-z0-9_]+)'")
 
 # The "auth" integration is excluded from the list of loaded integrations,
 # because its name triggers Sentry's data scrubbing rules, hiding all data.
@@ -155,8 +161,13 @@ class SentryEventProcessor:
     def async_update_integrations(self) -> None:
         """Refresh the metadata of all loaded integrations."""
         integrations: dict[str, IntegrationInfo] = {}
-        loggers: dict[str, str] = {}
-        for domain in self._hass.config.top_level_components:
+        # Integrations that declare each logger, built-in and custom ones
+        declared: defaultdict[str, tuple[set[str], set[str]]] = defaultdict(
+            lambda: (set(), set())
+        )
+        # Includes integrations only used as platforms, like a custom sensor
+        # platform set up from YAML
+        for domain in self._hass.config.all_components:
             if domain in EXCLUDED_INTEGRATIONS:
                 continue
             try:
@@ -165,7 +176,15 @@ class SentryEventProcessor:
                 continue
             integrations[domain] = IntegrationInfo.from_integration(integration)
             for logger in integration.loggers or ():
-                loggers.setdefault(logger, domain)
+                declared[logger][0 if integration.is_built_in else 1].add(domain)
+        loggers: dict[str, str] = {}
+        for logger, (built_in, custom) in declared.items():
+            # A library shared by several integrations is attributed to none
+            # of them, and a custom integration cannot take over a library a
+            # built-in integration declares
+            owners = built_in or custom
+            if len(owners) == 1:
+                loggers[logger] = next(iter(owners))
         self._integrations = integrations
         self._loggers = loggers
 
@@ -186,7 +205,12 @@ class SentryEventProcessor:
     def __call__(self, event: Event, hint: Hint) -> Event | None:
         """Process an event before it is sent to Sentry."""
         logger = event.get("logger")
-        attribution = self._attribute(logger, hint.get("exc_info"))
+        message = (event.get("logentry") or {}).get("formatted")
+        attribution = self._attribute(
+            logger,
+            hint.get("exc_info"),
+            message if isinstance(message, str) else None,
+        )
         if isinstance(attribution, DropReason):
             self.stats[f"events_dropped_{attribution}"] += 1
             return None
@@ -233,7 +257,9 @@ class SentryEventProcessor:
         """Process a Sentry log before it is sent to Sentry."""
         attributes = log["attributes"]
         logger = attributes.get("logger.name")
-        attribution = self._attribute(logger if isinstance(logger, str) else None, None)
+        attribution = self._attribute(
+            logger if isinstance(logger, str) else None, None, log.get("body")
+        )
         if isinstance(attribution, DropReason):
             self.stats[f"logs_dropped_{attribution}"] += 1
             return None
@@ -262,10 +288,12 @@ class SentryEventProcessor:
         return attributes
 
     def _attribute(
-        self, logger: str | None, exc_info: Any
+        self, logger: str | None, exc_info: Any, message: str | None = None
     ) -> _Attribution | DropReason:
         """Attribute telemetry to its integration, or say why to drop it."""
-        return self._attribute_source(self._resolve_source(logger, exc_info), logger)
+        return self._attribute_source(
+            self._resolve_source(logger, exc_info, message), logger
+        )
 
     def _attribute_source(
         self, source: EventSource | None, logger: str | None
@@ -313,7 +341,9 @@ class SentryEventProcessor:
 
         return _Attribution(tags, source, info, release)
 
-    def _resolve_source(self, logger: str | None, exc_info: Any) -> EventSource | None:
+    def _resolve_source(
+        self, logger: str | None, exc_info: Any, message: str | None
+    ) -> EventSource | None:
         """Find the integration responsible for an event.
 
         Custom integrations are the least vetted code running in Home
@@ -322,6 +352,14 @@ class SentryEventProcessor:
         innermost built-in integration frame wins, then the logger name and
         finally the setup or platform the event happened in.
         """
+        if logger in MISUSE_LOGGERS:
+            # The helpers already found the integration to blame, skipping
+            # the integrations they were told to exclude. Their report may
+            # also be logged from the event loop, away from the stack of the
+            # call it reports.
+            if message and (match := _MISUSE_INTEGRATION.search(message)):
+                return EventSource(match[2], custom=match[1] is not None)
+            return None
         frames = (
             self._traceback_sources(exc_info) if exc_info else self._stack_sources()
         )

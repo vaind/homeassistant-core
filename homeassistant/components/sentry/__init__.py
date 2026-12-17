@@ -210,6 +210,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: SentryConfigEntry) -> No
 
     @callback
     def _async_started(_: HomeAssistant) -> None:
+        # Platforms set up from YAML fire no component loaded event
+        processor.async_update_integrations()
         _async_update_preview_features()
         if report_setup_times:
             _async_report_setup_times(hass, processor)
