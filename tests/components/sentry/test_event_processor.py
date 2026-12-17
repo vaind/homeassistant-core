@@ -850,3 +850,19 @@ async def test_wrong_thread_report(
     assert result["tags"]["integration"] == "ironing_robot"
     assert result["tags"]["custom_component"] == "yes"
     assert result["fingerprint"] == ["{{ default }}", "ironing_robot"]
+
+
+def test_integration_attributes_failed_custom(
+    hass: HomeAssistant, processor: SentryEventProcessor
+) -> None:
+    """Test a custom integration that failed to set up is reported as custom."""
+    mock_integration(
+        hass, MockModule("broken_lamp", partial_manifest={"version": "0.2"}), False
+    )
+
+    attributes = processor.integration_attributes("broken_lamp")
+
+    assert attributes is not None
+    assert attributes["custom_component"] == "yes"
+    assert attributes["integration_version"] == "0.2"
+    assert attributes["sentry.release"] == "broken_lamp@0.2"

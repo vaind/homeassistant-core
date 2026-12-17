@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from pytest_homeassistant.common import MockConfigEntry
 
-from homeassistant.components.sentry import DATA_COLLECTION
+from homeassistant.components.sentry import DATA_COLLECTION, _drop_query_breadcrumb
 from homeassistant.components.sentry.const import (
     CONF_DSN,
     CONF_ENVIRONMENT,
@@ -75,7 +75,7 @@ async def test_setup_entry(hass: HomeAssistant) -> None:
         level=None, event_level=logging.ERROR, breadcrumb_level=logging.WARNING
     )
     assert sentry_aiohttp_mock.call_count == 1
-    sentry_sqlalchemy_mock.assert_not_called()
+    assert sentry_sqlalchemy_mock.call_count == 1
     assert sentry_mock.init.call_count == 1
 
     call_args = sentry_mock.init.call_args[1]
@@ -85,6 +85,7 @@ async def test_setup_entry(hass: HomeAssistant) -> None:
         "integrations": [
             sentry_logging_mock.return_value,
             sentry_aiohttp_mock.return_value,
+            sentry_sqlalchemy_mock.return_value,
         ],
         "release": current_version,
         "data_collection": DATA_COLLECTION,
@@ -93,7 +94,7 @@ async def test_setup_entry(hass: HomeAssistant) -> None:
         "transport": call_args["transport"],
         "in_app_include": ["homeassistant", "custom_components"],
         "trace_propagation_targets": [],
-        "disabled_integrations": [sentry_sqlalchemy_mock],
+        "before_breadcrumb": _drop_query_breadcrumb,
     }
     assert isinstance(call_args["before_send"], SentryEventProcessor)
 
@@ -114,7 +115,7 @@ async def test_setup_entry_with_tracing(
 
     call_args = sentry_mock.init.call_args[1]
     assert call_args["traces_sample_rate"] == 0.5
-    assert "disabled_integrations" not in call_args
+    assert "before_breadcrumb" not in call_args
     assert len(call_args["integrations"]) == 3
 
 
@@ -381,3 +382,12 @@ async def test_setup_metrics(
             "hue": (SETUP_DURATION_METRIC, 1.5),
         }
         assert distribution.call_args.kwargs["unit"] == "second"
+
+
+def test_drop_query_breadcrumb() -> None:
+    """Test only database query breadcrumbs are dropped."""
+    assert (
+        _drop_query_breadcrumb({"category": "query", "message": "SELECT 1"}, {}) is None
+    )
+    crumb = {"category": "httplib", "message": "GET"}
+    assert _drop_query_breadcrumb(crumb, {}) is crumb

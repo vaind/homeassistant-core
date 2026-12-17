@@ -7,11 +7,10 @@ import logging
 from typing import Any
 
 import sentry_sdk
-from sentry_sdk.integrations import Integration
 from sentry_sdk.integrations.aiohttp import AioHttpIntegration
 from sentry_sdk.integrations.logging import EventHandler, LoggingIntegration
 from sentry_sdk.integrations.sqlalchemy import SqlalchemyIntegration
-from sentry_sdk.types import DataCollectionUserOptions
+from sentry_sdk.types import Breadcrumb, BreadcrumbHint, DataCollectionUserOptions
 
 from homeassistant.components.labs import async_is_preview_feature_enabled
 from homeassistant.config_entries import ConfigEntry
@@ -130,19 +129,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: SentryConfigEntry) -> No
     transport, dropped_envelopes = make_transport_class(_on_rejected)
     entry.runtime_data = SentryData(processor, dropped_envelopes)
 
-    integrations: list[Integration] = [sentry_logging, AioHttpIntegration()]
     sdk_options: dict[str, Any]
     if entry.options.get(CONF_TRACING):
-        integrations.append(SqlalchemyIntegration())
         sdk_options = {
             "traces_sample_rate": entry.options.get(
                 CONF_TRACING_SAMPLE_RATE, DEFAULT_TRACING_SAMPLE_RATE
             ),
         }
     else:
-        # Without tracing, the integration only adds a breadcrumb for every
-        # recorder query, which pushes the useful breadcrumbs out of events
-        sdk_options = {"disabled_integrations": [SqlalchemyIntegration]}
+        # The SDK sets up an integration once per process, so the SQLAlchemy
+        # integration stays set up and tracing can be turned on without a
+        # restart. Without tracing it only adds a breadcrumb for every
+        # recorder query, which pushes the useful breadcrumbs out of events.
+        sdk_options = {"before_breadcrumb": _drop_query_breadcrumb}
 
     with async_pause_setup(hass, SetupPhases.WAIT_IMPORT_PACKAGES):
         # sentry_sdk.init imports modules based on the selected integrations
@@ -151,7 +150,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: SentryConfigEntry) -> No
             sentry_sdk.init(
                 dsn=entry.data[CONF_DSN],
                 environment=entry.options.get(CONF_ENVIRONMENT),
-                integrations=integrations,
+                integrations=[
+                    sentry_logging,
+                    AioHttpIntegration(),
+                    SqlalchemyIntegration(),
+                ],
                 release=current_version,
                 transport=transport,
                 in_app_include=["homeassistant", "custom_components"],
@@ -243,6 +246,13 @@ def _async_capture_misuse_reports(entry: SentryConfigEntry) -> None:
             logger.removeHandler(handler)
 
     entry.async_on_unload(_async_remove_handler)
+
+
+def _drop_query_breadcrumb(
+    crumb: Breadcrumb, hint: BreadcrumbHint
+) -> Breadcrumb | None:
+    """Drop the breadcrumbs of database queries."""
+    return None if crumb.get("category") == "query" else crumb
 
 
 @callback
