@@ -8,6 +8,7 @@ import sentry_sdk
 from sentry_sdk.integrations.aiohttp import AioHttpIntegration
 from sentry_sdk.integrations.logging import LoggingIntegration
 from sentry_sdk.integrations.sqlalchemy import SqlalchemyIntegration
+from sentry_sdk.types import DataCollectionUserOptions
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
@@ -37,6 +38,24 @@ from .const import (
     ENTITY_COMPONENTS,
 )
 
+_PII_TERMS = ["forwarded", "-ip", "remote-", "via", "-user"]
+
+# Collect about what send_default_pii=False collected in SDK 2.x. Local
+# variables in stack frames often hold credentials, so they are filtered.
+DATA_COLLECTION: DataCollectionUserOptions = {
+    "user_info": False,
+    "http_bodies": [],
+    "graphql": {"document": False, "variables": False},
+    "gen_ai": {"inputs": False, "outputs": False},
+    "mcp": {"inputs": False, "outputs": False},
+    "database_query_data": False,
+    "queues": False,
+    "http_headers": {"request": {"mode": "denylist", "terms": _PII_TERMS}},
+    "cookies": {"mode": "denylist", "terms": _PII_TERMS},
+    "url_query_params": {"mode": "denylist", "terms": _PII_TERMS},
+    "stack_frame_variables": {"mode": "denylist"},
+}
+
 LOGGER_INFO_REGEX = re.compile(r"^(\w+)\.?(\w+)?\.?(\w+)?\.?(\w+)?(?:\..*)?$")
 
 
@@ -54,12 +73,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         data.pop(CONF_ENVIRONMENT)
         hass.config_entries.async_update_entry(entry, data=data, options=options)
 
-    # https://docs.sentry.io/platforms/python/logging/
+    # https://docs.sentry.io/platforms/python/integrations/logging/
     sentry_logging = LoggingIntegration(
-        level=entry.options.get(CONF_LOGGING_LEVEL, DEFAULT_LOGGING_LEVEL),
+        # Sentry Logs are not sent
+        level=None,
         event_level=entry.options.get(
             CONF_LOGGING_EVENT_LEVEL, DEFAULT_LOGGING_EVENT_LEVEL
         ),
+        breadcrumb_level=entry.options.get(CONF_LOGGING_LEVEL, DEFAULT_LOGGING_LEVEL),
     )
 
     # Additional/extra data collection
@@ -89,6 +110,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
                     SqlalchemyIntegration(),
                 ],
                 release=current_version,
+                data_collection=DATA_COLLECTION,
                 before_send=lambda event, hint: process_before_send(
                     hass,
                     entry.options,
