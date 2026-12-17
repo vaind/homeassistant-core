@@ -4,8 +4,10 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import timedelta
 import logging
+from typing import Any
 
 import sentry_sdk
+from sentry_sdk.integrations import Integration
 from sentry_sdk.integrations.aiohttp import AioHttpIntegration
 from sentry_sdk.integrations.logging import EventHandler, LoggingIntegration
 from sentry_sdk.integrations.sqlalchemy import SqlalchemyIntegration
@@ -24,7 +26,7 @@ from homeassistant.helpers import instance_id, issue_registry as ir
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.system_info import async_get_system_info
-from homeassistant.setup import SetupPhases, async_pause_setup
+from homeassistant.setup import SetupPhases, async_get_setup_timings, async_pause_setup
 
 from .const import (
     CONF_DSN,
@@ -34,6 +36,7 @@ from .const import (
     CONF_LOGGING_LEVEL,
     CONF_LOGS,
     CONF_LOGS_LEVEL,
+    CONF_SETUP_METRICS,
     CONF_TRACING,
     CONF_TRACING_SAMPLE_RATE,
     DEFAULT_LOGGING_EVENT_LEVEL,
@@ -43,6 +46,7 @@ from .const import (
     DOMAIN,
     ISSUE_DSN_REJECTED,
     MISUSE_LOGGERS,
+    SETUP_DURATION_METRIC,
 )
 from .event_processor import SentryEventProcessor
 from .transport import make_transport_class
@@ -126,13 +130,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: SentryConfigEntry) -> No
     transport, dropped_envelopes = make_transport_class(_on_rejected)
     entry.runtime_data = SentryData(processor, dropped_envelopes)
 
-    tracing = {}
+    integrations: list[Integration] = [sentry_logging, AioHttpIntegration()]
+    sdk_options: dict[str, Any]
     if entry.options.get(CONF_TRACING):
-        tracing = {
+        integrations.append(SqlalchemyIntegration())
+        sdk_options = {
             "traces_sample_rate": entry.options.get(
                 CONF_TRACING_SAMPLE_RATE, DEFAULT_TRACING_SAMPLE_RATE
             ),
         }
+    else:
+        # Without tracing, the integration only adds a breadcrumb for every
+        # recorder query, which pushes the useful breadcrumbs out of events
+        sdk_options = {"disabled_integrations": [SqlalchemyIntegration]}
 
     with async_pause_setup(hass, SetupPhases.WAIT_IMPORT_PACKAGES):
         # sentry_sdk.init imports modules based on the selected integrations
@@ -141,11 +151,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: SentryConfigEntry) -> No
             sentry_sdk.init(
                 dsn=entry.data[CONF_DSN],
                 environment=entry.options.get(CONF_ENVIRONMENT),
-                integrations=[
-                    sentry_logging,
-                    AioHttpIntegration(),
-                    SqlalchemyIntegration(),
-                ],
+                integrations=integrations,
                 release=current_version,
                 transport=transport,
                 in_app_include=["homeassistant", "custom_components"],
@@ -154,7 +160,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: SentryConfigEntry) -> No
                 before_send_log=processor.process_log,
                 # Never send Sentry trace headers to third-party services
                 trace_propagation_targets=[],
-                **tracing,
+                **sdk_options,
             )
 
         await hass.async_add_import_executor_job(_init_sdk)
@@ -196,9 +202,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: SentryConfigEntry) -> No
         hass.bus.async_listen(EVENT_LABS_UPDATED, _async_update_preview_features)
     )
 
+    # Setup times are only recorded while Home Assistant starts, report them
+    # once for that start and not again when the entry is reloaded
+    report_setup_times = not hass.is_running and entry.options.get(
+        CONF_SETUP_METRICS, False
+    )
+
     @callback
     def _async_started(_: HomeAssistant) -> None:
         _async_update_preview_features()
+        if report_setup_times:
+            _async_report_setup_times(hass, processor)
         hass.async_create_task(_async_update_system_info())
         entry.async_on_unload(
             async_track_time_interval(
@@ -227,6 +241,18 @@ def _async_capture_misuse_reports(entry: SentryConfigEntry) -> None:
             logger.removeHandler(handler)
 
     entry.async_on_unload(_async_remove_handler)
+
+
+@callback
+def _async_report_setup_times(
+    hass: HomeAssistant, processor: SentryEventProcessor
+) -> None:
+    """Send the time each integration took to set up as Sentry metrics."""
+    for domain, seconds in async_get_setup_timings(hass).items():
+        if (attributes := processor.integration_attributes(domain)) is not None:
+            sentry_sdk.metrics.distribution(
+                SETUP_DURATION_METRIC, seconds, unit="second", attributes=attributes
+            )
 
 
 @callback

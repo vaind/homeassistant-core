@@ -37,6 +37,7 @@
           "logging_level": "The log level Sentry will record events as breadcrumbs for",
           "logs": "Send log messages to Sentry Logs",
           "logs_level": "The log level Sentry will send log messages for",
+          "setup_metrics": "Send the time each integration took to set up at startup as Sentry metrics",
           "tracing": "Enable performance tracing",
           "tracing_sample_rate": "Tracing sample rate; between 0.0 and 1.0 (1.0 = 100%)"
         }

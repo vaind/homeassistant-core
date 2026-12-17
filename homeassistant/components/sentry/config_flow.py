@@ -25,6 +25,7 @@ from .const import (
     CONF_LOGGING_LEVEL,
     CONF_LOGS,
     CONF_LOGS_LEVEL,
+    CONF_SETUP_METRICS,
     CONF_TRACING,
     CONF_TRACING_SAMPLE_RATE,
     DEFAULT_CUSTOM_INTEGRATION_RELEASE,
@@ -139,6 +140,12 @@ class SentryOptionsFlow(OptionsFlowWithReload):
                             CONF_LOGS_LEVEL, DEFAULT_LOGS_LEVEL
                         ),
                     ): probatio.In(LOGGING_LEVELS),
+                    probatio.Optional(
+                        CONF_SETUP_METRICS,
+                        default=self.config_entry.options.get(
+                            CONF_SETUP_METRICS, False
+                        ),
+                    ): bool,
                     probatio.Optional(
                         CONF_ENVIRONMENT,
                         default=self.config_entry.options.get(CONF_ENVIRONMENT),

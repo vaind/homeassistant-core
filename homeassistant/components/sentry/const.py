@@ -16,6 +16,7 @@ CONF_LOGGING_EVENT_LEVEL = "logging_event_level"
 CONF_LOGGING_LEVEL = "logging_level"
 CONF_LOGS = "logs"
 CONF_LOGS_LEVEL = "logs_level"
+CONF_SETUP_METRICS = "setup_metrics"
 CONF_TRACING = "tracing"
 CONF_TRACING_SAMPLE_RATE = "tracing_sample_rate"
 
@@ -36,3 +37,6 @@ LOGGING_LEVELS = {
 # Loggers of the helpers that report integrations using Home Assistant wrongly,
 # like doing blocking I/O in the event loop or calling deprecated APIs
 MISUSE_LOGGERS = ("homeassistant.helpers.frame", "homeassistant.util.loop")
+
+# Name of the metric with the time each integration took to set up
+SETUP_DURATION_METRIC = "homeassistant.integration.setup_duration"

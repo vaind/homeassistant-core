@@ -16,11 +16,13 @@ from homeassistant.components.sentry.const import (
     CONF_LOGGING_EVENT_LEVEL,
     CONF_LOGS,
     CONF_LOGS_LEVEL,
+    CONF_SETUP_METRICS,
     CONF_TRACING,
     CONF_TRACING_SAMPLE_RATE,
     DOMAIN,
     ISSUE_DSN_REJECTED,
     MISUSE_LOGGERS,
+    SETUP_DURATION_METRIC,
 )
 from homeassistant.components.sentry.event_processor import SentryEventProcessor
 from homeassistant.config_entries import ConfigEntryState
@@ -73,7 +75,7 @@ async def test_setup_entry(hass: HomeAssistant) -> None:
         level=None, event_level=logging.ERROR, breadcrumb_level=logging.WARNING
     )
     assert sentry_aiohttp_mock.call_count == 1
-    assert sentry_sqlalchemy_mock.call_count == 1
+    sentry_sqlalchemy_mock.assert_not_called()
     assert sentry_mock.init.call_count == 1
 
     call_args = sentry_mock.init.call_args[1]
@@ -83,7 +85,6 @@ async def test_setup_entry(hass: HomeAssistant) -> None:
         "integrations": [
             sentry_logging_mock.return_value,
             sentry_aiohttp_mock.return_value,
-            sentry_sqlalchemy_mock.return_value,
         ],
         "release": current_version,
         "data_collection": DATA_COLLECTION,
@@ -92,6 +93,7 @@ async def test_setup_entry(hass: HomeAssistant) -> None:
         "transport": call_args["transport"],
         "in_app_include": ["homeassistant", "custom_components"],
         "trace_propagation_targets": [],
+        "disabled_integrations": [sentry_sqlalchemy_mock],
     }
     assert isinstance(call_args["before_send"], SentryEventProcessor)
 
@@ -110,7 +112,10 @@ async def test_setup_entry_with_tracing(
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
 
-    assert sentry_mock.init.call_args[1]["traces_sample_rate"] == 0.5
+    call_args = sentry_mock.init.call_args[1]
+    assert call_args["traces_sample_rate"] == 0.5
+    assert "disabled_integrations" not in call_args
+    assert len(call_args["integrations"]) == 3
 
 
 @pytest.mark.parametrize(
@@ -327,3 +332,52 @@ async def test_dsn_rejected_issue(
     await hass.async_block_till_done()
 
     assert issue_registry.async_get_issue(DOMAIN, ISSUE_DSN_REJECTED) is None
+
+
+@pytest.mark.parametrize(
+    ("options", "state", "expected_metrics"),
+    [
+        pytest.param(
+            {CONF_SETUP_METRICS: True}, CoreState.not_running, 2, id="at_startup"
+        ),
+        pytest.param({}, CoreState.not_running, 0, id="option_off"),
+        pytest.param(
+            {CONF_SETUP_METRICS: True}, CoreState.running, 0, id="after_startup"
+        ),
+    ],
+)
+async def test_setup_metrics(
+    hass: HomeAssistant,
+    sentry_mock: MagicMock,
+    options: dict[str, Any],
+    state: CoreState,
+    expected_metrics: int,
+) -> None:
+    """Test integration setup times are sent as metrics once at startup."""
+    hass.set_state(state)
+    with patch(
+        "homeassistant.components.sentry.async_get_setup_timings",
+        return_value={"light": 0.25, "auth": 0.5, "hue": 1.5},
+    ):
+        entry = await _setup(hass, options)
+        hass.set_state(CoreState.running)
+        hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
+        await hass.async_block_till_done()
+
+        # Setup times are not reported again on reload
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+
+    distribution = sentry_mock.metrics.distribution
+    assert distribution.call_count == expected_metrics
+    if expected_metrics:
+        reported = {
+            call.kwargs["attributes"]["integration"]: call.args
+            for call in distribution.call_args_list
+        }
+        # "auth" is never reported, as its name makes Sentry scrub the data
+        assert reported == {
+            "light": (SETUP_DURATION_METRIC, 0.25),
+            "hue": (SETUP_DURATION_METRIC, 1.5),
+        }
+        assert distribution.call_args.kwargs["unit"] == "second"
