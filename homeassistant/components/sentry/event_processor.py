@@ -1,5 +1,6 @@
 """Enrich and filter Sentry events with Home Assistant context."""
 
+from collections import defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import os
@@ -139,8 +140,13 @@ class SentryEventProcessor:
     def async_update_integrations(self) -> None:
         """Refresh the metadata of all loaded integrations."""
         integrations: dict[str, IntegrationInfo] = {}
-        loggers: dict[str, str] = {}
-        for domain in self._hass.config.top_level_components:
+        # Integrations that declare each logger, built-in and custom ones
+        declared: defaultdict[str, tuple[set[str], set[str]]] = defaultdict(
+            lambda: (set(), set())
+        )
+        # Includes integrations only used as platforms, like a custom sensor
+        # platform set up from YAML
+        for domain in self._hass.config.all_components:
             if domain in EXCLUDED_INTEGRATIONS:
                 continue
             try:
@@ -149,7 +155,15 @@ class SentryEventProcessor:
                 continue
             integrations[domain] = IntegrationInfo.from_integration(integration)
             for logger in integration.loggers or ():
-                loggers.setdefault(logger, domain)
+                declared[logger][0 if integration.is_built_in else 1].add(domain)
+        loggers: dict[str, str] = {}
+        for logger, (built_in, custom) in declared.items():
+            # A library shared by several integrations is attributed to none
+            # of them, and a custom integration cannot take over a library a
+            # built-in integration declares
+            owners = built_in or custom
+            if len(owners) == 1:
+                loggers[logger] = next(iter(owners))
         self._integrations = integrations
         self._loggers = loggers
 
