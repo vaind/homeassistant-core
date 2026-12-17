@@ -16,6 +16,7 @@ from homeassistant.components.sentry.const import (
     CONF_LOGGING_LEVEL,
     CONF_LOGS,
     CONF_LOGS_LEVEL,
+    CONF_SETUP_METRICS,
     CONF_TRACING,
     CONF_TRACING_SAMPLE_RATE,
     DOMAIN,
@@ -168,6 +169,7 @@ async def test_options_flow(hass: HomeAssistant) -> None:
                 CONF_LOGGING_LEVEL: logging.DEBUG,
                 CONF_LOGS: True,
                 CONF_LOGS_LEVEL: logging.INFO,
+                CONF_SETUP_METRICS: True,
                 CONF_TRACING: True,
                 CONF_TRACING_SAMPLE_RATE: 0.5,
             },
@@ -185,6 +187,7 @@ async def test_options_flow(hass: HomeAssistant) -> None:
         CONF_LOGGING_LEVEL: logging.DEBUG,
         CONF_LOGS: True,
         CONF_LOGS_LEVEL: logging.INFO,
+        CONF_SETUP_METRICS: True,
         CONF_TRACING: True,
         CONF_TRACING_SAMPLE_RATE: 0.5,
     }

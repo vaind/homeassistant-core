@@ -639,6 +639,43 @@ def test_stats_and_diagnostics(
     assert processor.as_diagnostics() == snapshot
 
 
+@pytest.mark.parametrize(
+    ("domain", "attributes"),
+    [
+        pytest.param(
+            "hue", {"integration": "hue", "custom_component": "no"}, id="core"
+        ),
+        pytest.param(
+            "ironing_robot",
+            {
+                "integration": "ironing_robot",
+                "custom_component": "yes",
+                "integration_version": "1.2.3",
+                "sentry.release": "ironing_robot@1.2.3",
+            },
+            id="custom",
+        ),
+    ],
+)
+def test_integration_attributes(
+    processor: SentryEventProcessor, domain: str, attributes: dict[str, str]
+) -> None:
+    """Test telemetry about an integration gets its attributes."""
+    assert processor.integration_attributes(domain) == {**BASE_TAGS, **attributes}
+
+
+@pytest.mark.parametrize(
+    "domain", ["ironing_robot", "auth"], ids=["custom_filtered", "excluded"]
+)
+def test_integration_attributes_dropped(
+    processor: SentryEventProcessor, options: dict[str, Any], domain: str
+) -> None:
+    """Test no telemetry is sent about filtered or excluded integrations."""
+    options[CONF_EVENT_CUSTOM_COMPONENTS] = False
+
+    assert processor.integration_attributes(domain) is None
+
+
 def test_platform_only_custom_integration(
     hass: HomeAssistant, processor: SentryEventProcessor, options: dict[str, Any]
 ) -> None:
@@ -813,3 +850,19 @@ async def test_wrong_thread_report(
     assert result["tags"]["integration"] == "ironing_robot"
     assert result["tags"]["custom_component"] == "yes"
     assert result["fingerprint"] == ["{{ default }}", "ironing_robot"]
+
+
+def test_integration_attributes_failed_custom(
+    hass: HomeAssistant, processor: SentryEventProcessor
+) -> None:
+    """Test a custom integration that failed to set up is reported as custom."""
+    mock_integration(
+        hass, MockModule("broken_lamp", partial_manifest={"version": "0.2"}), False
+    )
+
+    attributes = processor.integration_attributes("broken_lamp")
+
+    assert attributes is not None
+    assert attributes["custom_component"] == "yes"
+    assert attributes["integration_version"] == "0.2"
+    assert attributes["sentry.release"] == "broken_lamp@0.2"

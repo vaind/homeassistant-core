@@ -289,10 +289,33 @@ class SentryEventProcessor:
             attributes["trace_run_id"] = trace_id[1]
         return log
 
+    def integration_attributes(self, domain: str) -> dict[str, str] | None:
+        """Return the attributes of telemetry about an integration.
+
+        Returns None when telemetry about the integration should not be sent.
+        """
+        if domain in EXCLUDED_INTEGRATIONS:
+            return None
+        attribution = self._attribute_source(EventSource(domain), None)
+        if isinstance(attribution, DropReason):
+            return None
+        attributes = dict(attribution.tags)
+        if attribution.release is not None:
+            attributes[SPANDATA.SENTRY_RELEASE] = attribution.release
+        return attributes
+
     def _attribute(
         self, logger: str | None, exc_info: Any, message: str | None = None
     ) -> _Attribution | DropReason:
         """Attribute telemetry to its integration, or say why to drop it."""
+        return self._attribute_source(
+            self._resolve_source(logger, exc_info, message), logger
+        )
+
+    def _attribute_source(
+        self, source: EventSource | None, logger: str | None
+    ) -> _Attribution | DropReason:
+        """Attribute telemetry to a resolved source, or say why to drop it."""
         options = self._get_options()
         tags: dict[str, str] = {
             "channel": self._channel,
@@ -301,7 +324,6 @@ class SentryEventProcessor:
             "ha_version": current_version,
         }
 
-        source = self._resolve_source(logger, exc_info, message)
         if source is None:
             if logger and not logger.startswith("homeassistant."):
                 if not options.get(CONF_EVENT_THIRD_PARTY_PACKAGES):
