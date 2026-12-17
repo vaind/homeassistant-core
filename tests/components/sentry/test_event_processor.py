@@ -133,9 +133,13 @@ def test_enriched_custom_integration_event(
 
     assert result is not None
     assert result["release"] == "ironing_robot@1.2.3"
+    assert result["tags"]["ha_version"] == current_version
     assert result["tags"] == snapshot(name="tags", exclude=props("ha_version"))
     assert result["contexts"]["Integration"] == snapshot(name="integration")
-    assert result["contexts"]["Home Assistant"] == snapshot(name="home_assistant")
+    assert result["contexts"]["Home Assistant"] == snapshot(
+        name="home_assistant", exclude=props("version")
+    )
+    assert result["contexts"]["Home Assistant"]["version"] == current_version
     assert result["user"] == {"id": "12345"}
 
 

@@ -195,6 +195,7 @@ class SentryEventProcessor:
         event.setdefault("tags", {}).update(tags)
         event.setdefault("user", {})["id"] = self._huuid
         contexts["Home Assistant"] = {
+            "version": current_version,
             "channel": self._channel,
             "custom_components": "\n".join(
                 sorted(
