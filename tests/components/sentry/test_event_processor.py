@@ -472,3 +472,42 @@ def test_shared_logger(
 
     assert result is not None
     assert result["tags"].get("integration") == expected
+
+
+def test_failed_custom_integration(
+    hass: HomeAssistant, processor: SentryEventProcessor, options: dict[str, Any]
+) -> None:
+    """Test a custom integration that failed to set up is known as custom."""
+    # Loaded by the loader, but never added to the components
+    mock_integration(
+        hass, MockModule("broken_lamp", partial_manifest={"version": "0.2"}), False
+    )
+
+    token = current_setup_group.set(("broken_lamp", None))
+    try:
+        result = processor({}, {})
+        options[CONF_EVENT_CUSTOM_COMPONENTS] = False
+        dropped = processor({}, {})
+    finally:
+        current_setup_group.reset(token)
+
+    assert result is not None
+    assert result["tags"]["custom_component"] == "yes"
+    assert result["tags"]["integration_version"] == "0.2"
+    assert result["release"] == "broken_lamp@0.2"
+    assert dropped is None
+
+
+@pytest.mark.parametrize("domain", ["auth", "not_loaded"])
+def test_no_integration_metadata(processor: SentryEventProcessor, domain: str) -> None:
+    """Test excluded and unknown integrations get no metadata."""
+    token = current_setup_group.set((domain, None))
+    try:
+        result = processor({}, {})
+    finally:
+        current_setup_group.reset(token)
+
+    assert result is not None
+    assert result["tags"]["integration"] == domain
+    assert result["tags"]["custom_component"] == "no"
+    assert "Integration" not in result["contexts"]

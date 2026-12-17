@@ -157,6 +157,23 @@ class SentryEventProcessor:
         self._integrations = integrations
         self._loggers = loggers
 
+    def _integration_info(self, domain: str) -> IntegrationInfo | None:
+        """Return the metadata of an integration.
+
+        An integration that failed to set up is not a loaded component, but
+        the loader knows it. Reading the loader cache is a single dictionary
+        lookup, which is safe from any thread.
+        """
+        if (info := self._integrations.get(domain)) is not None:
+            return info
+        if domain in EXCLUDED_INTEGRATIONS:
+            return None
+        try:
+            integration = async_get_loaded_integration(self._hass, domain)
+        except IntegrationNotLoaded:
+            return None
+        return IntegrationInfo.from_integration(integration)
+
     def __call__(self, event: Event, hint: Hint) -> Event | None:
         """Process an event before it is sent to Sentry."""
         options = self._get_options()
@@ -182,7 +199,7 @@ class SentryEventProcessor:
         integrations = self._integrations
         contexts = event.setdefault("contexts", {})
         if source is not None:
-            info = integrations.get(source.domain)
+            info = self._integration_info(source.domain)
             custom = source.custom or (info is not None and not info.is_built_in)
             if custom and not options.get(CONF_EVENT_CUSTOM_COMPONENTS):
                 return None
