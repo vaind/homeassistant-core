@@ -37,3 +37,17 @@
     'uuid': '12345',
   })
 # ---
+# name: test_stats_and_diagnostics
+  dict({
+    'custom_integrations': list([
+      'ironing_robot@1.2.3',
+    ]),
+    'manifest_loggers': dict({
+      'aiohue': 'hue',
+      'pyironing': 'ironing_robot',
+    }),
+    'preview_features': list([
+      'frontend.winter_mode',
+    ]),
+  })
+# ---

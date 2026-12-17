@@ -12,16 +12,25 @@ from homeassistant.components.sentry import DATA_COLLECTION
 from homeassistant.components.sentry.const import (
     CONF_DSN,
     CONF_ENVIRONMENT,
+    CONF_EVENT_MISUSE,
+    CONF_LOGGING_EVENT_LEVEL,
     CONF_LOGS,
     CONF_LOGS_LEVEL,
     CONF_TRACING,
     CONF_TRACING_SAMPLE_RATE,
     DOMAIN,
+    ISSUE_DSN_REJECTED,
+    MISUSE_LOGGERS,
 )
 from homeassistant.components.sentry.event_processor import SentryEventProcessor
 from homeassistant.config_entries import ConfigEntryState
-from homeassistant.const import __version__ as current_version
-from homeassistant.core import HomeAssistant
+from homeassistant.const import (
+    EVENT_HOMEASSISTANT_STARTED,
+    EVENT_LABS_UPDATED,
+    __version__ as current_version,
+)
+from homeassistant.core import CoreState, HomeAssistant
+from homeassistant.helpers import issue_registry as ir
 
 DSN = "http://public@example.com/1"
 
@@ -80,6 +89,8 @@ async def test_setup_entry(hass: HomeAssistant) -> None:
         "data_collection": DATA_COLLECTION,
         "before_send": call_args["before_send"],
         "before_send_log": call_args["before_send"].process_log,
+        "transport": call_args["transport"],
+        "in_app_include": ["homeassistant", "custom_components"],
         "trace_propagation_targets": [],
     }
     assert isinstance(call_args["before_send"], SentryEventProcessor)
@@ -206,3 +217,113 @@ async def test_setup_entry_with_logs(hass: HomeAssistant) -> None:
     sentry_logging_mock.assert_called_once_with(
         level=logging.INFO, event_level=logging.ERROR, breadcrumb_level=logging.WARNING
     )
+
+
+async def _setup(hass: HomeAssistant, options: dict[str, Any]) -> MockConfigEntry:
+    entry = MockConfigEntry(
+        domain=DOMAIN, data={CONF_DSN: DSN}, options=options, minor_version=2
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    return entry
+
+
+@pytest.mark.usefixtures("sentry_mock")
+async def test_misuse_reports(hass: HomeAssistant) -> None:
+    """Test warnings about misusing integrations are sent as events."""
+    with patch("homeassistant.components.sentry.EventHandler") as handler_mock:
+        entry = await _setup(hass, {CONF_EVENT_MISUSE: True})
+
+    handler_mock.assert_called_once_with(level=logging.WARNING)
+    handler = handler_mock.return_value
+    for name in MISUSE_LOGGERS:
+        assert handler in logging.getLogger(name).handlers
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+    for name in MISUSE_LOGGERS:
+        assert handler not in logging.getLogger(name).handlers
+
+
+@pytest.mark.usefixtures("sentry_mock")
+@pytest.mark.parametrize(
+    "options",
+    [
+        pytest.param({}, id="disabled"),
+        pytest.param(
+            {CONF_EVENT_MISUSE: True, CONF_LOGGING_EVENT_LEVEL: logging.WARNING},
+            id="already_events",
+        ),
+    ],
+)
+async def test_no_misuse_reports(hass: HomeAssistant, options: dict[str, Any]) -> None:
+    """Test misuse warnings get no extra handler when not needed."""
+    with patch("homeassistant.components.sentry.EventHandler") as handler_mock:
+        await _setup(hass, options)
+
+    handler_mock.assert_not_called()
+
+
+async def test_preview_features(hass: HomeAssistant, sentry_mock: MagicMock) -> None:
+    """Test enabled Labs preview features are tracked."""
+    enabled = {("frontend", "winter_mode")}
+    hass.set_state(CoreState.not_running)
+
+    with (
+        patch(
+            "homeassistant.components.sentry.LABS_PREVIEW_FEATURES",
+            {"frontend": {"winter_mode": {}}, "camera": {"two_way_audio": {}}},
+        ),
+        patch(
+            "homeassistant.components.sentry.async_is_preview_feature_enabled",
+            side_effect=lambda hass, domain, feature: (domain, feature) in enabled,
+        ),
+    ):
+        await _setup(hass, {})
+        processor: SentryEventProcessor = sentry_mock.init.call_args[1]["before_send"]
+        assert processor.preview_features == frozenset()
+
+        hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
+        await hass.async_block_till_done()
+        assert processor.preview_features == {("frontend", "winter_mode")}
+
+        enabled.add(("camera", "two_way_audio"))
+        hass.bus.async_fire(EVENT_LABS_UPDATED)
+        await hass.async_block_till_done()
+        assert processor.preview_features == {
+            ("frontend", "winter_mode"),
+            ("camera", "two_way_audio"),
+        }
+
+
+async def test_dsn_rejected_issue(
+    hass: HomeAssistant, sentry_mock: MagicMock, issue_registry: ir.IssueRegistry
+) -> None:
+    """Test a repair issue is raised when Sentry rejects the DSN."""
+    entry = await _setup(hass, {})
+    transport = sentry_mock.init.call_args[1]["transport"]
+
+    await hass.async_add_executor_job(
+        transport.on_dropped_event, MagicMock(), "status_401"
+    )
+    await hass.async_add_executor_job(
+        transport.on_dropped_event, MagicMock(), "status_401"
+    )
+    await hass.async_add_executor_job(
+        transport.on_dropped_event, MagicMock(), "status_429"
+    )
+    await hass.async_block_till_done()
+
+    issue = issue_registry.async_get_issue(DOMAIN, ISSUE_DSN_REJECTED)
+    assert issue is not None
+    assert issue.severity is ir.IssueSeverity.ERROR
+    assert dict(entry.runtime_data.dropped_envelopes) == {
+        "status_401": 2,
+        "status_429": 1,
+    }
+
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert issue_registry.async_get_issue(DOMAIN, ISSUE_DSN_REJECTED) is None

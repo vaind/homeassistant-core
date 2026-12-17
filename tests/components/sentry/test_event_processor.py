@@ -1,5 +1,6 @@
 """Tests for the Sentry event processor."""
 
+from collections.abc import Callable
 import os
 import sys
 from types import TracebackType
@@ -480,3 +481,79 @@ def test_log_automation_trace(processor: SentryEventProcessor) -> None:
     assert result is not None
     assert result["attributes"]["trace_item"] == "automation.wake_up"
     assert result["attributes"]["trace_run_id"] == "abc123"
+
+
+def _call_from(filename: str, func: Callable[[], Any]) -> Any:
+    """Call a function from a frame that appears to be in the given file."""
+    namespace: dict[str, Any] = {"func": func}
+    exec(compile("def caller():\n    return func()\n", filename, "exec"), namespace)  # noqa: S102
+    return namespace["caller"]()
+
+
+def test_message_attributed_from_stack(
+    processor: SentryEventProcessor, custom_path: str
+) -> None:
+    """Test a message without exception is attributed from the logging stack."""
+    result = _call_from(
+        os.path.join(custom_path, "ironing_robot", "sensor.py"),
+        lambda: processor({"logger": "homeassistant.helpers.frame"}, {}),
+    )
+
+    assert result is not None
+    assert result["tags"]["integration"] == "ironing_robot"
+    assert result["tags"]["platform"] == "sensor"
+    # Misuse reports are grouped per integration
+    assert result["fingerprint"] == ["{{ default }}", "ironing_robot"]
+
+
+def test_message_stack_skips_sentry(processor: SentryEventProcessor) -> None:
+    """Test the Sentry integration's own frames are not used for attribution."""
+    result = _call_from(
+        os.path.join(ha_components.__path__[0], "sentry", "__init__.py"),
+        lambda: processor({"logger": "homeassistant.helpers.frame"}, {}),
+    )
+
+    assert result is not None
+    assert "integration" not in result["tags"]
+    assert "fingerprint" not in result
+
+
+def test_preview_features_context(processor: SentryEventProcessor) -> None:
+    """Test enabled Labs preview features are sent as feature flags."""
+    processor.preview_features = frozenset(
+        {("frontend", "winter_mode"), ("camera", "two_way_audio")}
+    )
+
+    result = processor({}, {})
+
+    assert result is not None
+    assert result["contexts"]["flags"] == {
+        "values": [
+            {"flag": "labs.camera.two_way_audio", "result": True},
+            {"flag": "labs.frontend.winter_mode", "result": True},
+        ]
+    }
+
+
+def test_stats_and_diagnostics(
+    processor: SentryEventProcessor,
+    options: dict[str, Any],
+    snapshot: SnapshotAssertion,
+) -> None:
+    """Test processed events and logs are counted."""
+    processor({"logger": "tuyapi"}, {})
+    processor({"logger": "homeassistant.components.hue"}, {})
+    processor.process_log(_log("tuyapi"), {})
+    processor.process_log(_log("homeassistant.components.hue"), {})
+    options[CONF_EVENT_CUSTOM_COMPONENTS] = False
+    processor({"logger": "custom_components.ironing_robot"}, {})
+    processor.preview_features = frozenset({("frontend", "winter_mode")})
+
+    assert processor.stats == {
+        "events_sent": 1,
+        "events_dropped_third_party_package": 1,
+        "events_dropped_custom_integration": 1,
+        "logs_sent": 1,
+        "logs_dropped_third_party_package": 1,
+    }
+    assert processor.as_diagnostics() == snapshot

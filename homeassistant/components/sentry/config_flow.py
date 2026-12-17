@@ -7,18 +7,19 @@ import probatio
 from sentry_sdk.utils import BadDsn, Dsn
 
 from homeassistant.config_entries import (
-    ConfigEntry,
     ConfigFlow,
     ConfigFlowResult,
     OptionsFlowWithReload,
 )
 from homeassistant.core import DOMAIN as HOMEASSISTANT_DOMAIN, callback
 
+from . import SentryConfigEntry
 from .const import (
     CONF_CUSTOM_INTEGRATION_RELEASE,
     CONF_DSN,
     CONF_ENVIRONMENT,
     CONF_EVENT_CUSTOM_COMPONENTS,
+    CONF_EVENT_MISUSE,
     CONF_EVENT_THIRD_PARTY_PACKAGES,
     CONF_LOGGING_EVENT_LEVEL,
     CONF_LOGGING_LEVEL,
@@ -50,7 +51,7 @@ class SentryConfigFlow(ConfigFlow, domain=DOMAIN):
     @callback
     @override
     def async_get_options_flow(
-        config_entry: ConfigEntry,
+        config_entry: SentryConfigEntry,
     ) -> SentryOptionsFlow:
         """Get the options flow for this handler."""
         return SentryOptionsFlow()
@@ -66,21 +67,40 @@ class SentryConfigFlow(ConfigFlow, domain=DOMAIN):
                 translation_domain=HOMEASSISTANT_DOMAIN,
             )
 
-        errors = {}
-        if user_input is not None:
-            try:
-                Dsn(user_input["dsn"])
-            except BadDsn:
-                errors["base"] = "bad_dsn"
-            except Exception:
-                _LOGGER.exception("Unexpected exception")
-                errors["base"] = "unknown"
-            else:
-                return self.async_create_entry(title="Sentry", data=user_input)
+        errors: dict[str, str] = {}
+        if user_input is not None and not (errors := _validate_dsn(user_input)):
+            return self.async_create_entry(title="Sentry", data=user_input)
 
         return self.async_show_form(
             step_id="user", data_schema=DATA_SCHEMA, errors=errors
         )
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Handle changing the DSN."""
+        entry = self._get_reconfigure_entry()
+        errors: dict[str, str] = {}
+        if user_input is not None and not (errors := _validate_dsn(user_input)):
+            return self.async_update_reload_and_abort(entry, data_updates=user_input)
+
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=self.add_suggested_values_to_schema(DATA_SCHEMA, entry.data),
+            errors=errors,
+        )
+
+
+def _validate_dsn(user_input: dict[str, Any]) -> dict[str, str]:
+    """Return the errors of a DSN entered by the user."""
+    try:
+        Dsn(user_input[CONF_DSN])
+    except BadDsn:
+        return {"base": "bad_dsn"}
+    except Exception:
+        _LOGGER.exception("Unexpected exception")
+        return {"base": "unknown"}
+    return {}
 
 
 class SentryOptionsFlow(OptionsFlowWithReload):
@@ -135,6 +155,10 @@ class SentryOptionsFlow(OptionsFlowWithReload):
                             CONF_CUSTOM_INTEGRATION_RELEASE,
                             DEFAULT_CUSTOM_INTEGRATION_RELEASE,
                         ),
+                    ): bool,
+                    probatio.Optional(
+                        CONF_EVENT_MISUSE,
+                        default=self.config_entry.options.get(CONF_EVENT_MISUSE, False),
                     ): bool,
                     probatio.Optional(
                         CONF_EVENT_THIRD_PARTY_PACKAGES,

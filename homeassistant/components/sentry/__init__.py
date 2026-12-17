@@ -1,17 +1,26 @@
 """The sentry integration."""
 
+from collections import Counter
+from dataclasses import dataclass
 from datetime import timedelta
+import logging
 
 import sentry_sdk
 from sentry_sdk.integrations.aiohttp import AioHttpIntegration
-from sentry_sdk.integrations.logging import LoggingIntegration
+from sentry_sdk.integrations.logging import EventHandler, LoggingIntegration
 from sentry_sdk.integrations.sqlalchemy import SqlalchemyIntegration
 from sentry_sdk.types import DataCollectionUserOptions
 
+from homeassistant.components.labs import async_is_preview_feature_enabled
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import EVENT_COMPONENT_LOADED, __version__ as current_version
+from homeassistant.const import (
+    EVENT_COMPONENT_LOADED,
+    EVENT_LABS_UPDATED,
+    __version__ as current_version,
+)
 from homeassistant.core import Event, HomeAssistant, callback, get_release_channel
-from homeassistant.helpers import instance_id
+from homeassistant.generated.labs import LABS_PREVIEW_FEATURES
+from homeassistant.helpers import instance_id, issue_registry as ir
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.system_info import async_get_system_info
@@ -20,6 +29,7 @@ from homeassistant.setup import SetupPhases, async_pause_setup
 from .const import (
     CONF_DSN,
     CONF_ENVIRONMENT,
+    CONF_EVENT_MISUSE,
     CONF_LOGGING_EVENT_LEVEL,
     CONF_LOGGING_LEVEL,
     CONF_LOGS,
@@ -30,8 +40,23 @@ from .const import (
     DEFAULT_LOGGING_LEVEL,
     DEFAULT_LOGS_LEVEL,
     DEFAULT_TRACING_SAMPLE_RATE,
+    DOMAIN,
+    ISSUE_DSN_REJECTED,
+    MISUSE_LOGGERS,
 )
 from .event_processor import SentryEventProcessor
+from .transport import make_transport_class
+
+type SentryConfigEntry = ConfigEntry[SentryData]
+
+
+@dataclass(slots=True)
+class SentryData:
+    """Runtime data of the Sentry integration."""
+
+    processor: SentryEventProcessor
+    dropped_envelopes: Counter[str]
+
 
 _PII_TERMS = ["forwarded", "-ip", "remote-", "via", "-user"]
 
@@ -55,7 +80,7 @@ SYSTEM_INFO_UPDATE_INTERVAL = timedelta(hours=1)
 CLIENT_CLOSE_TIMEOUT = 2.0
 
 
-async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+async def async_migrate_entry(hass: HomeAssistant, entry: SentryConfigEntry) -> None:
     """Migrate an old config entry."""
     if entry.version == 1 and entry.minor_version < 2:
         data = {**entry.data}
@@ -70,7 +95,7 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         )
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+async def async_setup_entry(hass: HomeAssistant, entry: SentryConfigEntry) -> None:
     """Set up Sentry from a config entry."""
     # https://docs.sentry.io/platforms/python/integrations/logging/
     sentry_logging = LoggingIntegration(
@@ -91,6 +116,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         system_info=await async_get_system_info(hass),
     )
     processor.async_update_integrations()
+
+    # A reload, like after reconfiguring the DSN, checks the DSN again
+    ir.async_delete_issue(hass, DOMAIN, ISSUE_DSN_REJECTED)
+
+    def _on_rejected() -> None:
+        hass.loop.call_soon_threadsafe(_async_create_dsn_rejected_issue, hass)
+
+    transport, dropped_envelopes = make_transport_class(_on_rejected)
+    entry.runtime_data = SentryData(processor, dropped_envelopes)
 
     tracing = {}
     if entry.options.get(CONF_TRACING):
@@ -113,6 +147,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
                     SqlalchemyIntegration(),
                 ],
                 release=current_version,
+                transport=transport,
+                in_app_include=["homeassistant", "custom_components"],
                 data_collection=DATA_COLLECTION,
                 before_send=processor,
                 before_send_log=processor.process_log,
@@ -130,6 +166,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
     entry.async_on_unload(_async_close_client)
 
+    event_level = entry.options.get(
+        CONF_LOGGING_EVENT_LEVEL, DEFAULT_LOGGING_EVENT_LEVEL
+    )
+    if entry.options.get(CONF_EVENT_MISUSE) and event_level > logging.WARNING:
+        _async_capture_misuse_reports(entry)
+
     @callback
     def _async_component_loaded(event: Event) -> None:
         processor.async_update_integrations()
@@ -142,7 +184,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         processor.system_info = await async_get_system_info(hass)
 
     @callback
+    def _async_update_preview_features(*_: object) -> None:
+        processor.preview_features = frozenset(
+            (domain, feature)
+            for domain, features in LABS_PREVIEW_FEATURES.items()
+            for feature in features
+            if async_is_preview_feature_enabled(hass, domain, feature)
+        )
+
+    entry.async_on_unload(
+        hass.bus.async_listen(EVENT_LABS_UPDATED, _async_update_preview_features)
+    )
+
+    @callback
     def _async_started(_: HomeAssistant) -> None:
+        _async_update_preview_features()
         hass.async_create_task(_async_update_system_info())
         entry.async_on_unload(
             async_track_time_interval(
@@ -153,5 +209,34 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     entry.async_on_unload(async_at_started(hass, _async_started))
 
 
-async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+async def async_unload_entry(hass: HomeAssistant, entry: SentryConfigEntry) -> None:
     """Unload a config entry."""
+
+
+@callback
+def _async_capture_misuse_reports(entry: SentryConfigEntry) -> None:
+    """Send warnings about integrations misusing Home Assistant as events."""
+    handler = EventHandler(level=logging.WARNING)
+    loggers = [logging.getLogger(name) for name in MISUSE_LOGGERS]
+    for logger in loggers:
+        logger.addHandler(handler)
+
+    @callback
+    def _async_remove_handler() -> None:
+        for logger in loggers:
+            logger.removeHandler(handler)
+
+    entry.async_on_unload(_async_remove_handler)
+
+
+@callback
+def _async_create_dsn_rejected_issue(hass: HomeAssistant) -> None:
+    """Tell the user Sentry rejects the configured DSN."""
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        ISSUE_DSN_REJECTED,
+        is_fixable=False,
+        severity=ir.IssueSeverity.ERROR,
+        translation_key=ISSUE_DSN_REJECTED,
+    )

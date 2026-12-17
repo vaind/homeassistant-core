@@ -10,6 +10,7 @@ from homeassistant.components.sentry.const import (
     CONF_CUSTOM_INTEGRATION_RELEASE,
     CONF_ENVIRONMENT,
     CONF_EVENT_CUSTOM_COMPONENTS,
+    CONF_EVENT_MISUSE,
     CONF_EVENT_THIRD_PARTY_PACKAGES,
     CONF_LOGGING_EVENT_LEVEL,
     CONF_LOGGING_LEVEL,
@@ -161,6 +162,7 @@ async def test_options_flow(hass: HomeAssistant) -> None:
                 CONF_CUSTOM_INTEGRATION_RELEASE: False,
                 CONF_ENVIRONMENT: "Test",
                 CONF_EVENT_CUSTOM_COMPONENTS: True,
+                CONF_EVENT_MISUSE: True,
                 CONF_EVENT_THIRD_PARTY_PACKAGES: True,
                 CONF_LOGGING_EVENT_LEVEL: logging.DEBUG,
                 CONF_LOGGING_LEVEL: logging.DEBUG,
@@ -177,6 +179,7 @@ async def test_options_flow(hass: HomeAssistant) -> None:
         CONF_CUSTOM_INTEGRATION_RELEASE: False,
         CONF_ENVIRONMENT: "Test",
         CONF_EVENT_CUSTOM_COMPONENTS: True,
+        CONF_EVENT_MISUSE: True,
         CONF_EVENT_THIRD_PARTY_PACKAGES: True,
         CONF_LOGGING_EVENT_LEVEL: logging.DEBUG,
         CONF_LOGGING_LEVEL: logging.DEBUG,
@@ -187,3 +190,38 @@ async def test_options_flow(hass: HomeAssistant) -> None:
     }
     # Changed options reload the entry
     assert len(mock_setup_entry.mock_calls) == 2
+
+
+async def test_reconfigure(hass: HomeAssistant) -> None:
+    """Test changing the DSN."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={"dsn": "http://public@sentry.local/1"},
+        minor_version=2,
+    )
+    entry.add_to_hass(hass)
+
+    result = await entry.start_reconfigure_flow(hass)
+    assert result.get("type") is FlowResultType.FORM
+    assert result.get("step_id") == "reconfigure"
+
+    with patch("homeassistant.components.sentry.config_flow.Dsn", side_effect=BadDsn):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"dsn": "foo"}
+        )
+
+    assert result.get("type") is FlowResultType.FORM
+    assert result.get("errors") == {"base": "bad_dsn"}
+
+    with patch(
+        "homeassistant.components.sentry.async_setup_entry", return_value=None
+    ) as mock_setup_entry:
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"dsn": "http://public@sentry.local/2"}
+        )
+        await hass.async_block_till_done()
+
+    assert result.get("type") is FlowResultType.ABORT
+    assert result.get("reason") == "reconfigure_successful"
+    assert entry.data == {"dsn": "http://public@sentry.local/2"}
+    assert len(mock_setup_entry.mock_calls) == 1
