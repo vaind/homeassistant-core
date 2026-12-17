@@ -6,7 +6,8 @@ import os
 from types import TracebackType
 from typing import Any
 
-from sentry_sdk.types import Event, Hint
+from sentry_sdk.consts import SPANDATA
+from sentry_sdk.types import Event, Hint, Log
 
 from homeassistant import components as ha_components
 from homeassistant.config_entries import current_entry
@@ -96,6 +97,15 @@ def _split_module_path(parts: list[str], custom: bool) -> EventSource | None:
     return EventSource(parts[0], platform, custom)
 
 
+@dataclass(frozen=True, slots=True)
+class _Attribution:
+    """The integration and tags an event or log is attributed to."""
+
+    tags: dict[str, str]
+    integration: IntegrationInfo | None
+    release: str | None
+
+
 class SentryEventProcessor:
     """Attribute Sentry events to integrations and enrich them with context.
 
@@ -145,55 +155,23 @@ class SentryEventProcessor:
 
     def __call__(self, event: Event, hint: Hint) -> Event | None:
         """Process an event before it is sent to Sentry."""
-        options = self._get_options()
+        if (
+            attribution := self._attribute(event.get("logger"), hint.get("exc_info"))
+        ) is None:
+            return None
 
-        tags: dict[str, str] = {
-            "channel": self._channel,
-            "installation_type": str(self.system_info["installation_type"]),
-            "uuid": self._huuid,
-            "ha_version": current_version,
-        }
-
-        source = self._resolve_source(event, hint)
-        if source is None:
-            logger = event.get("logger")
-            if logger and not logger.startswith("homeassistant."):
-                if not options.get(CONF_EVENT_THIRD_PARTY_PACKAGES):
-                    return None
-                tags["package"] = logger.partition(".")[0]
-            elif logger and (parts := logger.split(".")) and len(parts) > 2:
-                # Not an integration, could be a helper, or something else.
-                tags[parts[1]] = parts[2]
-
-        integrations = self._integrations
         contexts = event.setdefault("contexts", {})
-        if source is not None:
-            info = integrations.get(source.domain)
-            custom = source.custom or (info is not None and not info.is_built_in)
-            if custom and not options.get(CONF_EVENT_CUSTOM_COMPONENTS):
-                return None
-            tags["integration"] = source.domain
-            tags["custom_component"] = "yes" if custom else "no"
-            if source.platform:
-                tags["platform"] = source.platform
-            if info is not None:
-                contexts["Integration"] = info.as_context()
-                if custom and info.version:
-                    tags["integration_version"] = info.version
-                    if options.get(
-                        CONF_CUSTOM_INTEGRATION_RELEASE,
-                        DEFAULT_CUSTOM_INTEGRATION_RELEASE,
-                    ):
-                        event["release"] = f"{info.domain}@{info.version}"
-
+        if attribution.integration is not None:
+            contexts["Integration"] = attribution.integration.as_context()
+        if attribution.release is not None:
+            event["release"] = attribution.release
         if (trace_id := trace_id_get()) is not None:
-            # Lets the automation or script run be looked up in its trace
             trace_key, run_id = trace_id
-            tags["trace_item"] = trace_key
             contexts["Trace"] = {"item": trace_key, "run_id": run_id}
 
-        event.setdefault("tags", {}).update(tags)
+        event.setdefault("tags", {}).update(attribution.tags)
         event.setdefault("user", {})["id"] = self._huuid
+        integrations = self._integrations
         contexts["Home Assistant"] = {
             "version": current_version,
             "channel": self._channel,
@@ -209,7 +187,70 @@ class SentryEventProcessor:
         }
         return event
 
-    def _resolve_source(self, event: Event, hint: Hint) -> EventSource | None:
+    def process_log(self, log: Log, hint: Hint) -> Log | None:
+        """Process a Sentry log before it is sent to Sentry."""
+        attributes = log["attributes"]
+        logger = attributes.get("logger.name")
+        if (
+            attribution := self._attribute(
+                logger if isinstance(logger, str) else None, None
+            )
+        ) is None:
+            return None
+
+        attributes.update(attribution.tags)
+        if attribution.release is not None:
+            attributes[SPANDATA.SENTRY_RELEASE] = attribution.release
+        if (trace_id := trace_id_get()) is not None:
+            attributes["trace_run_id"] = trace_id[1]
+        return log
+
+    def _attribute(self, logger: str | None, exc_info: Any) -> _Attribution | None:
+        """Attribute telemetry to its integration, or return None to drop it."""
+        options = self._get_options()
+        tags: dict[str, str] = {
+            "channel": self._channel,
+            "installation_type": str(self.system_info["installation_type"]),
+            "uuid": self._huuid,
+            "ha_version": current_version,
+        }
+
+        source = self._resolve_source(logger, exc_info)
+        if source is None:
+            if logger and not logger.startswith("homeassistant."):
+                if not options.get(CONF_EVENT_THIRD_PARTY_PACKAGES):
+                    return None
+                tags["package"] = logger.partition(".")[0]
+            elif logger and (parts := logger.split(".")) and len(parts) > 2:
+                # Not an integration, could be a helper, or something else.
+                tags[parts[1]] = parts[2]
+
+        info: IntegrationInfo | None = None
+        release: str | None = None
+        if source is not None:
+            info = self._integrations.get(source.domain)
+            custom = source.custom or (info is not None and not info.is_built_in)
+            if custom and not options.get(CONF_EVENT_CUSTOM_COMPONENTS):
+                return None
+            tags["integration"] = source.domain
+            tags["custom_component"] = "yes" if custom else "no"
+            if source.platform:
+                tags["platform"] = source.platform
+            if info is not None and custom and info.version:
+                tags["integration_version"] = info.version
+                if options.get(
+                    CONF_CUSTOM_INTEGRATION_RELEASE,
+                    DEFAULT_CUSTOM_INTEGRATION_RELEASE,
+                ):
+                    release = f"{info.domain}@{info.version}"
+
+        if (trace_id := trace_id_get()) is not None:
+            # Lets the automation or script run be looked up in its trace
+            tags["trace_item"] = trace_id[0]
+
+        return _Attribution(tags, info, release)
+
+    def _resolve_source(self, logger: str | None, exc_info: Any) -> EventSource | None:
         """Find the integration responsible for an event.
 
         Custom integrations are the least vetted code running in Home
@@ -218,8 +259,8 @@ class SentryEventProcessor:
         innermost built-in integration frame wins, then the logger name and
         finally the setup or platform the event happened in.
         """
-        frames = self._traceback_sources(hint.get("exc_info"))
-        logger_source = self._logger_source(event.get("logger"))
+        frames = self._traceback_sources(exc_info)
+        logger_source = self._logger_source(logger)
 
         for source in frames:
             if source.custom:

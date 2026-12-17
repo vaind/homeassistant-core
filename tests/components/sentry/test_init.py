@@ -12,6 +12,8 @@ from homeassistant.components.sentry import DATA_COLLECTION
 from homeassistant.components.sentry.const import (
     CONF_DSN,
     CONF_ENVIRONMENT,
+    CONF_LOGS,
+    CONF_LOGS_LEVEL,
     CONF_TRACING,
     CONF_TRACING_SAMPLE_RATE,
     DOMAIN,
@@ -77,6 +79,7 @@ async def test_setup_entry(hass: HomeAssistant) -> None:
         "release": current_version,
         "data_collection": DATA_COLLECTION,
         "before_send": call_args["before_send"],
+        "before_send_log": call_args["before_send"].process_log,
         "trace_propagation_targets": [],
     }
     assert isinstance(call_args["before_send"], SentryEventProcessor)
@@ -177,3 +180,29 @@ async def test_component_loaded_updates_integrations(
         await hass.async_block_till_done()
 
     update_mock.assert_called_once_with()
+
+
+async def test_setup_entry_with_logs(hass: HomeAssistant) -> None:
+    """Test Sentry Logs are captured from the configured level."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_DSN: DSN},
+        options={CONF_LOGS: True, CONF_LOGS_LEVEL: logging.INFO},
+        minor_version=2,
+    )
+    entry.add_to_hass(hass)
+
+    with (
+        patch("homeassistant.components.sentry.AioHttpIntegration"),
+        patch("homeassistant.components.sentry.SqlalchemyIntegration"),
+        patch(
+            "homeassistant.components.sentry.LoggingIntegration"
+        ) as sentry_logging_mock,
+        patch("homeassistant.components.sentry.sentry_sdk"),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    sentry_logging_mock.assert_called_once_with(
+        level=logging.INFO, event_level=logging.ERROR, breadcrumb_level=logging.WARNING
+    )
