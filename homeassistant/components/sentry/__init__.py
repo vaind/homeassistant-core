@@ -22,10 +22,13 @@ from .const import (
     CONF_ENVIRONMENT,
     CONF_LOGGING_EVENT_LEVEL,
     CONF_LOGGING_LEVEL,
+    CONF_LOGS,
+    CONF_LOGS_LEVEL,
     CONF_TRACING,
     CONF_TRACING_SAMPLE_RATE,
     DEFAULT_LOGGING_EVENT_LEVEL,
     DEFAULT_LOGGING_LEVEL,
+    DEFAULT_LOGS_LEVEL,
     DEFAULT_TRACING_SAMPLE_RATE,
 )
 from .event_processor import SentryEventProcessor
@@ -71,8 +74,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Set up Sentry from a config entry."""
     # https://docs.sentry.io/platforms/python/integrations/logging/
     sentry_logging = LoggingIntegration(
-        # Sentry Logs are not sent
-        level=None,
+        level=entry.options.get(CONF_LOGS_LEVEL, DEFAULT_LOGS_LEVEL)
+        if entry.options.get(CONF_LOGS)
+        else None,
         event_level=entry.options.get(
             CONF_LOGGING_EVENT_LEVEL, DEFAULT_LOGGING_EVENT_LEVEL
         ),
@@ -111,6 +115,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
                 release=current_version,
                 data_collection=DATA_COLLECTION,
                 before_send=processor,
+                before_send_log=processor.process_log,
                 # Never send Sentry trace headers to third-party services
                 trace_propagation_targets=[],
                 **tracing,

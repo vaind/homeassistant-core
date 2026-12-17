@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 from pytest_homeassistant.common import MockModule, mock_integration
+from sentry_sdk.types import Log
 from sentry_sdk.utils import event_from_exception
 from syrupy.assertion import SnapshotAssertion
 from syrupy.filters import props
@@ -404,6 +405,81 @@ def test_integrations_refresh(
     assert result["contexts"]["Home Assistant"]["integrations"] == (
         "hue\nironing_robot\npuppies\nrecorder"
     )
+
+
+def _log(logger: str) -> Log:
+    """Create a Sentry log as the SDK's logging integration does."""
+    return {
+        "severity_text": "warn",
+        "severity_number": 13,
+        "body": "Something happened",
+        "attributes": {"logger.name": logger, "sentry.release": current_version},
+        "time_unix_nano": 0,
+        "trace_id": None,
+        "span_id": None,
+    }
+
+
+@pytest.mark.parametrize(
+    ("logger", "attributes"),
+    [
+        pytest.param(
+            "custom_components.ironing_robot.switch",
+            {
+                "integration": "ironing_robot",
+                "platform": "switch",
+                "custom_component": "yes",
+                "integration_version": "1.2.3",
+                "sentry.release": "ironing_robot@1.2.3",
+            },
+            id="custom",
+        ),
+        pytest.param(
+            "aiohue.v2",
+            {"integration": "hue", "custom_component": "no"},
+            id="core",
+        ),
+    ],
+)
+def test_log_attribution(
+    processor: SentryEventProcessor, logger: str, attributes: dict[str, str]
+) -> None:
+    """Test Sentry logs are attributed like events."""
+    result = processor.process_log(_log(logger), {})
+
+    assert result is not None
+    assert result["attributes"] == {
+        "logger.name": logger,
+        "sentry.release": current_version,
+        **BASE_TAGS,
+        **attributes,
+    }
+
+
+@pytest.mark.parametrize(
+    "logger", ["custom_components.ironing_robot", "tuyapi"], ids=["custom", "package"]
+)
+def test_log_filtering(
+    processor: SentryEventProcessor, options: dict[str, Any], logger: str
+) -> None:
+    """Test Sentry logs are filtered like events."""
+    options[CONF_EVENT_CUSTOM_COMPONENTS] = False
+    options[CONF_EVENT_THIRD_PARTY_PACKAGES] = False
+
+    assert processor.process_log(_log(logger), {}) is None
+
+
+def test_log_automation_trace(processor: SentryEventProcessor) -> None:
+    """Test logs in an automation run reference its trace."""
+    token = trace_id_cv.set(("automation.wake_up", "abc123"))
+    try:
+        result = processor.process_log(_log("homeassistant.components.hue"), {})
+    finally:
+        trace_id_cv.reset(token)
+
+    assert result is not None
+    assert result["attributes"]["trace_item"] == "automation.wake_up"
+    assert result["attributes"]["trace_run_id"] == "abc123"
 
 
 def test_platform_only_custom_integration(
