@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 import pytest
 from pytest_homeassistant.common import MockConfigEntry
 
-from homeassistant.components.sentry import process_before_send
+from homeassistant.components.sentry import DATA_COLLECTION, process_before_send
 from homeassistant.components.sentry.const import (
     CONF_DSN,
     CONF_ENVIRONMENT,
@@ -51,7 +51,7 @@ async def test_setup_entry(hass: HomeAssistant) -> None:
 
     assert sentry_logging_mock.call_count == 1
     sentry_logging_mock.assert_called_once_with(
-        level=logging.WARNING, event_level=logging.ERROR
+        level=None, event_level=logging.ERROR, breadcrumb_level=logging.WARNING
     )
 
     assert sentry_aiohttp_mock.call_count == 1
@@ -65,6 +65,7 @@ async def test_setup_entry(hass: HomeAssistant) -> None:
         "integrations",
         "release",
         "before_send",
+        "data_collection",
     }
     assert call_args["dsn"] == "http://public@example.com/1"
     assert call_args["environment"] == "production"
@@ -75,6 +76,7 @@ async def test_setup_entry(hass: HomeAssistant) -> None:
     ]
     assert call_args["release"] == current_version
     assert call_args["before_send"]
+    assert call_args["data_collection"] == DATA_COLLECTION
 
 
 async def test_setup_entry_with_tracing(hass: HomeAssistant) -> None:
@@ -102,6 +104,7 @@ async def test_setup_entry_with_tracing(hass: HomeAssistant) -> None:
         "integrations",
         "release",
         "before_send",
+        "data_collection",
         "traces_sample_rate",
     }
     assert call_args["traces_sample_rate"] == 0.5
