@@ -16,7 +16,6 @@ from homeassistant import components as ha_components
 from homeassistant.components.sentry.const import (
     CONF_CUSTOM_INTEGRATION_RELEASE,
     CONF_EVENT_CUSTOM_COMPONENTS,
-    CONF_EVENT_HANDLED,
     CONF_EVENT_THIRD_PARTY_PACKAGES,
 )
 from homeassistant.components.sentry.event_processor import SentryEventProcessor
@@ -320,44 +319,11 @@ def test_filter_log_events(
     assert (processor({"logger": logger}, {}) is not None) is sent
 
 
-@pytest.mark.parametrize(
-    ("handled", "send_handled", "sent"),
-    [
-        (True, True, True),
-        (True, False, False),
-        (False, False, True),
-        (False, True, True),
-    ],
-)
-def test_filter_handled_events(
-    processor: SentryEventProcessor,
-    options: dict[str, Any],
-    handled: bool,
-    send_handled: bool,
-    sent: bool,
-) -> None:
-    """Test filtering of handled exceptions based on the exception mechanism."""
-    options[CONF_EVENT_HANDLED] = send_handled
-    event, hint = event_from_exception(
-        _exc_info(__file__), mechanism={"type": "test", "handled": handled}
-    )
+def test_handled_events_are_sent(processor: SentryEventProcessor) -> None:
+    """Test exceptions caught and logged are sent."""
+    event, hint = _logged_exception("homeassistant.components.hue", _exc_info(__file__))
 
-    assert (processor(event, hint) is not None) is sent
-
-
-@pytest.mark.parametrize(("send_handled", "sent"), [(True, True), (False, False)])
-def test_filter_log_messages_as_handled(
-    processor: SentryEventProcessor,
-    options: dict[str, Any],
-    send_handled: bool,
-    sent: bool,
-) -> None:
-    """Test log messages without an exception count as handled."""
-    options[CONF_EVENT_HANDLED] = send_handled
-
-    result = processor({"logger": "homeassistant.components.hue"}, {})
-
-    assert (result is not None) is sent
+    assert processor(event, hint) is not None
 
 
 def test_platform_context(processor: SentryEventProcessor) -> None:

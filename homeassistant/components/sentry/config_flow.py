@@ -19,14 +19,12 @@ from .const import (
     CONF_DSN,
     CONF_ENVIRONMENT,
     CONF_EVENT_CUSTOM_COMPONENTS,
-    CONF_EVENT_HANDLED,
     CONF_EVENT_THIRD_PARTY_PACKAGES,
     CONF_LOGGING_EVENT_LEVEL,
     CONF_LOGGING_LEVEL,
     CONF_TRACING,
     CONF_TRACING_SAMPLE_RATE,
     DEFAULT_CUSTOM_INTEGRATION_RELEASE,
-    DEFAULT_EVENT_HANDLED,
     DEFAULT_LOGGING_EVENT_LEVEL,
     DEFAULT_LOGGING_LEVEL,
     DEFAULT_TRACING_SAMPLE_RATE,
@@ -112,12 +110,6 @@ class SentryOptionsFlow(OptionsFlowWithReload):
                         CONF_ENVIRONMENT,
                         default=self.config_entry.options.get(CONF_ENVIRONMENT),
                     ): str,
-                    probatio.Optional(
-                        CONF_EVENT_HANDLED,
-                        default=self.config_entry.options.get(
-                            CONF_EVENT_HANDLED, DEFAULT_EVENT_HANDLED
-                        ),
-                    ): bool,
                     probatio.Optional(
                         CONF_EVENT_CUSTOM_COMPONENTS,
                         default=self.config_entry.options.get(

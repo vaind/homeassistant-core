@@ -20,7 +20,6 @@ from homeassistant.setup import SetupPhases, async_pause_setup
 from .const import (
     CONF_DSN,
     CONF_ENVIRONMENT,
-    CONF_EVENT_HANDLED,
     CONF_LOGGING_EVENT_LEVEL,
     CONF_LOGGING_LEVEL,
     CONF_TRACING,
@@ -60,9 +59,9 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         options = {**entry.options}
         if environment := data.pop(CONF_ENVIRONMENT, None):
             options.setdefault(CONF_ENVIRONMENT, environment)
-        # The handled events filter never matched any event before, so all
-        # entries have been sending handled events regardless of the option.
-        options[CONF_EVENT_HANDLED] = True
+        # The option never filtered anything, as it read a tag the SDK no
+        # longer sets
+        options.pop("event_handled", None)
         hass.config_entries.async_update_entry(
             entry, data=data, options=options, minor_version=2
         )

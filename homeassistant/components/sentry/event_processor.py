@@ -26,10 +26,8 @@ from homeassistant.setup import current_setup_group
 from .const import (
     CONF_CUSTOM_INTEGRATION_RELEASE,
     CONF_EVENT_CUSTOM_COMPONENTS,
-    CONF_EVENT_HANDLED,
     CONF_EVENT_THIRD_PARTY_PACKAGES,
     DEFAULT_CUSTOM_INTEGRATION_RELEASE,
-    DEFAULT_EVENT_HANDLED,
 )
 
 # The "auth" integration is excluded from the list of loaded integrations,
@@ -148,11 +146,6 @@ class SentryEventProcessor:
     def __call__(self, event: Event, hint: Hint) -> Event | None:
         """Process an event before it is sent to Sentry."""
         options = self._get_options()
-
-        if not options.get(CONF_EVENT_HANDLED, DEFAULT_EVENT_HANDLED) and _is_handled(
-            event
-        ):
-            return None
 
         tags: dict[str, str] = {
             "channel": self._channel,
@@ -289,14 +282,3 @@ def _context_source() -> EventSource | None:
     if (setup_group := current_setup_group.get()) is not None:
         return EventSource(setup_group[0])
     return None
-
-
-def _is_handled(event: Event) -> bool:
-    """Return whether an event is not an unhandled exception.
-
-    Exceptions caught and logged, and log messages without an exception,
-    are handled. Only exceptions that reached a top-level hook of the SDK
-    are not.
-    """
-    values = event.get("exception", {}).get("values") or ()
-    return all((value.get("mechanism") or {}).get("handled", True) for value in values)

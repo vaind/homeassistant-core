@@ -12,7 +12,6 @@ from homeassistant.components.sentry import DATA_COLLECTION
 from homeassistant.components.sentry.const import (
     CONF_DSN,
     CONF_ENVIRONMENT,
-    CONF_EVENT_HANDLED,
     CONF_TRACING,
     CONF_TRACING_SAMPLE_RATE,
     DOMAIN,
@@ -106,14 +105,14 @@ async def test_setup_entry_with_tracing(
         pytest.param(
             {CONF_DSN: DSN, CONF_ENVIRONMENT: "production"},
             {},
-            {CONF_ENVIRONMENT: "production", CONF_EVENT_HANDLED: True},
+            {CONF_ENVIRONMENT: "production"},
             id="environment_in_data",
         ),
         pytest.param(
             {CONF_DSN: DSN, CONF_ENVIRONMENT: ""},
-            {CONF_EVENT_HANDLED: False},
-            {CONF_EVENT_HANDLED: True},
-            id="handled_events_disabled",
+            {"event_handled": False},
+            {},
+            id="handled_events_option",
         ),
     ],
 )
