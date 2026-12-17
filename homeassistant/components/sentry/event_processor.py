@@ -341,9 +341,9 @@ class SentryEventProcessor:
     ) -> EventSource | None:
         """Find the integration responsible for an event.
 
-        Custom integrations are the least vetted code running in Home
-        Assistant, so when one is on the stack of the exception or emitted
-        the log record, the event is attributed to it. Otherwise the
+        For an exception, custom integrations are the least vetted code
+        running in Home Assistant, so when one is on the exception's stack or
+        emitted the log record, the event is attributed to it. Otherwise the
         innermost built-in integration frame wins, then the logger name and
         finally the setup or platform the event happened in.
         """
@@ -355,11 +355,19 @@ class SentryEventProcessor:
             if message and (match := _MISUSE_INTEGRATION.search(message)):
                 return EventSource(match[2], custom=match[1] is not None)
             return None
-        frames = (
-            self._traceback_sources(exc_info) if exc_info else self._stack_sources()
-        )
         logger_source = self._logger_source(logger)
+        if not exc_info:
+            # The logger names the module that logged the message. Code higher
+            # up the stack only led to it, so the stack is only used when the
+            # logger belongs to no integration, like a helper's, and then the
+            # innermost integration frame wins.
+            if logger_source is not None:
+                return logger_source
+            if stack := self._stack_sources():
+                return stack[0]
+            return _context_source()
 
+        frames = self._traceback_sources(exc_info)
         for source in frames:
             if source.custom:
                 return source
