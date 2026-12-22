@@ -18,6 +18,7 @@ from homeassistant.helpers import (
     chat_session,
     config_validation as cv,
     intent,
+    llm,
     singleton,
 )
 
@@ -158,6 +159,21 @@ async def async_converse(
                 conversation_input.as_dict(),
             )
         )
+        turn = llm.AgentTurn(
+            agent_id=agent_id,
+            conversation_id=conversation_id,
+            language=language,
+            device_id=device_id,
+            text=text,
+        )
+
+        async def _async_process() -> ConversationResult:
+            with llm.async_instrument_agent_turn(hass, turn):
+                result = await method(conversation_input)
+                turn.conversation_id = result.conversation_id
+                turn.speech = result.response.speech.get("plain", {}).get("speech")
+                return result
+
         try:
             if isinstance(agent, ConversationEntity):
                 # The chat log keeps a failed turn, so return its ID on errors.
@@ -165,9 +181,10 @@ async def async_converse(
                     hass, conversation_id, context=context
                 ) as session:
                     conversation_input.conversation_id = session.conversation_id
-                    result = await method(conversation_input)
+                    turn.conversation_id = session.conversation_id
+                    result = await _async_process()
             else:
-                result = await method(conversation_input)
+                result = await _async_process()
         except HomeAssistantError as err:
             if (
                 chat_log := current_chat_log.get()

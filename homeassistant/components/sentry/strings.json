@@ -28,6 +28,7 @@
     "step": {
       "init": {
         "data": {
+          "ai_data": "Record AI agent prompts, responses, tool arguments and tool results",
           "custom_integration_release": "Report custom integration errors under the integration's own release",
           "environment": "Optional name of the environment.",
           "event_custom_components": "Send events from custom components",
@@ -42,6 +43,7 @@
           "tracing_sample_rate": "Tracing sample rate; between 0.0 and 1.0 (1.0 = 100%)"
         },
         "data_description": {
+          "ai_data": "Sent with traced AI agent turns, tool calls and model calls. They can hold personal data, like what you asked and the state of your home.",
           "event_misuse": "Reports about custom integrations are only sent when events from custom components are sent too."
         }
       }

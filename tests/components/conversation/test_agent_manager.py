@@ -1,6 +1,7 @@
 """Test agent manager."""
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Generator
+from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any
 from unittest.mock import Mock, PropertyMock, patch
@@ -22,7 +23,7 @@ from homeassistant.components.conversation.chat_log import DATA_CHAT_LOGS
 from homeassistant.components.conversation.default_agent import DefaultAgent
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import chat_session
+from homeassistant.helpers import chat_session, llm
 from homeassistant.helpers.intent import (
     IntentResponse,
     IntentResponseErrorCode,
@@ -270,3 +271,61 @@ async def test_async_converse_failed_first_turn(
         ("user", "test command"),
         ("assistant", "Error: Provider is down"),
     ]
+
+
+class TurnInstrumentation(llm.LLMInstrumentation):
+    """Instrumentation that records the agent turns it observes."""
+
+    def __init__(self) -> None:
+        """Initialize."""
+        self.turns: list[tuple[llm.AgentTurn, str | None, BaseException | None]] = []
+
+    @contextmanager
+    def agent_turn(self, turn: llm.AgentTurn) -> Generator[None]:
+        """Record the turn and its conversation ID when it starts."""
+        started_id = turn.conversation_id
+        try:
+            yield
+        except BaseException as err:
+            self.turns.append((turn, started_id, err))
+            raise
+        self.turns.append((turn, started_id, None))
+
+
+async def test_async_converse_instrumentation(
+    hass: HomeAssistant, init_components: None
+) -> None:
+    """Test instrumentation sees the agent turn with its conversation and answer."""
+    instrumentation = TurnInstrumentation()
+    llm.async_register_instrumentation(hass, instrumentation)
+
+    result = await async_converse(
+        hass,
+        text="test command",
+        conversation_id=None,
+        context=Context(),
+        language="en",
+        device_id="test device id",
+    )
+    with patch(
+        "homeassistant.components.conversation.default_agent.DefaultAgent._async_handle_message",
+        side_effect=HomeAssistantError("Provider is down"),
+    ):
+        await async_converse(
+            hass, "Hello", result.conversation_id, Context(), language="en"
+        )
+
+    (turn, started_id, error), (failed, _, failed_error) = instrumentation.turns
+    assert error is None
+    # The conversation ID is known when the turn starts
+    assert started_id == result.conversation_id
+    assert turn == llm.AgentTurn(
+        agent_id="conversation.home_assistant",
+        conversation_id=result.conversation_id,
+        language="en",
+        device_id="test device id",
+        text="test command",
+        speech=result.response.speech["plain"]["speech"],
+    )
+    assert isinstance(failed_error, HomeAssistantError)
+    assert failed.speech is None

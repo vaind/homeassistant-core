@@ -1,6 +1,7 @@
 """The sentry integration."""
 
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 import logging
@@ -21,13 +22,15 @@ from homeassistant.const import (
 )
 from homeassistant.core import Event, HomeAssistant, callback, get_release_channel
 from homeassistant.generated.labs import LABS_PREVIEW_FEATURES
-from homeassistant.helpers import instance_id, issue_registry as ir
+from homeassistant.helpers import instance_id, issue_registry as ir, llm
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.system_info import async_get_system_info
 from homeassistant.setup import SetupPhases, async_get_setup_timings, async_pause_setup
 
+from .ai_tracing import SentryLLMInstrumentation
 from .const import (
+    CONF_AI_DATA,
     CONF_DSN,
     CONF_ENVIRONMENT,
     CONF_EVENT_MISUSE,
@@ -78,6 +81,18 @@ DATA_COLLECTION: DataCollectionUserOptions = {
     "url_query_params": {"mode": "denylist", "terms": _PII_TERMS},
     "stack_frame_variables": {"mode": "denylist"},
 }
+
+
+def _data_collection(options: Mapping[str, Any]) -> DataCollectionUserOptions:
+    """Return what the SDK collects, with AI data only when the user opts in."""
+    if not options.get(CONF_AI_DATA):
+        return DATA_COLLECTION
+    return {
+        **DATA_COLLECTION,
+        "gen_ai": {"inputs": True, "outputs": True},
+        "mcp": {"inputs": True, "outputs": True},
+    }
+
 
 SYSTEM_INFO_UPDATE_INTERVAL = timedelta(hours=1)
 CLIENT_CLOSE_TIMEOUT = 2.0
@@ -158,7 +173,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: SentryConfigEntry) -> No
                 release=current_version,
                 transport=transport,
                 in_app_include=["homeassistant", "custom_components"],
-                data_collection=DATA_COLLECTION,
+                data_collection=_data_collection(entry.options),
                 before_send=processor,
                 before_send_log=processor.process_log,
                 # Never send Sentry trace headers to third-party services
@@ -174,6 +189,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: SentryConfigEntry) -> No
         )
 
     entry.async_on_unload(_async_close_client)
+
+    if entry.options.get(CONF_TRACING):
+        entry.async_on_unload(
+            llm.async_register_instrumentation(hass, SentryLLMInstrumentation())
+        )
 
     event_level = entry.options.get(
         CONF_LOGGING_EVENT_LEVEL, DEFAULT_LOGGING_EVENT_LEVEL

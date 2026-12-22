@@ -1,6 +1,9 @@
 """Tests for the llm helpers."""
 
+from collections.abc import Generator
+from contextlib import contextmanager
 from decimal import Decimal
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import probatio
@@ -1972,3 +1975,96 @@ def test_format_short_ids(
 ) -> None:
     """Test full IDs get the shortest suffix that is unique for their prefix."""
     assert llm.format_short_ids(pairs) == expected
+
+
+class RecordingInstrumentation(llm.LLMInstrumentation):
+    """Instrumentation that records what it observes."""
+
+    def __init__(self) -> None:
+        """Initialize."""
+        self.observed: list[tuple[str, Any, BaseException | None]] = []
+
+    @contextmanager
+    def agent_turn(self, turn: llm.AgentTurn) -> Generator[None]:
+        """Record an agent turn."""
+        try:
+            yield
+        except BaseException as err:
+            self.observed.append(("turn", turn, err))
+            raise
+        self.observed.append(("turn", turn, None))
+
+    @contextmanager
+    def tool_call(self, call: llm.ToolCall) -> Generator[None]:
+        """Record a tool call."""
+        try:
+            yield
+        except BaseException as err:
+            self.observed.append(("tool", call, err))
+            raise
+        self.observed.append(("tool", call, None))
+
+
+async def test_instrumentation_tool_call(
+    hass: HomeAssistant, llm_context: llm.LLMContext
+) -> None:
+    """Test instrumentation runs around tool calls and sees their result."""
+    expected = llm.ToolResult(data={"answer": 42})
+    tool = MagicMock(spec=llm.Tool)
+    tool.name = "test_tool"
+    tool.async_call = AsyncMock(return_value=expected)
+    instance = llm.APIInstance(
+        MyAPI(hass=hass, id="test", name="Test"), "", llm_context, [tool]
+    )
+    instrumentation = RecordingInstrumentation()
+    unregister = llm.async_register_instrumentation(hass, instrumentation)
+
+    tool_input = llm.ToolInput(tool.name, {"x": 1})
+    await instance.async_call_tool(tool_input)
+    with pytest.raises(HomeAssistantError):
+        await instance.async_call_tool(llm.ToolInput("missing_tool", {}))
+    unregister()
+    await instance.async_call_tool(tool_input)
+
+    (kind, call, error), (_, missing, missing_error) = instrumentation.observed
+    assert kind == "tool"
+    assert error is None
+    assert call.tool_input is tool_input
+    assert call.llm_context is llm_context
+    assert call.tool is tool
+    assert call.result is expected
+    assert missing.tool is None
+    assert missing.result is None
+    assert isinstance(missing_error, HomeAssistantError)
+
+
+def test_instrumentation_defaults() -> None:
+    """Test the base instrumentation observes nothing."""
+    instrumentation = llm.LLMInstrumentation()
+    turn = llm.AgentTurn(
+        agent_id="a", conversation_id=None, language="en", device_id=None, text=""
+    )
+    call = llm.ToolCall(
+        tool_input=llm.ToolInput("tool", {}),
+        llm_context=llm.LLMContext("test", None, None, "assist", None),
+    )
+
+    with instrumentation.agent_turn(turn), instrumentation.tool_call(call):
+        pass
+
+
+async def test_instrument_agent_turn(hass: HomeAssistant) -> None:
+    """Test instrumentation runs around agent turns, in registration order."""
+    first, second = RecordingInstrumentation(), RecordingInstrumentation()
+    llm.async_register_instrumentation(hass, first)
+    llm.async_register_instrumentation(hass, second)
+    turn = llm.AgentTurn(
+        agent_id="a", conversation_id="c", language="en", device_id=None, text="hi"
+    )
+
+    with pytest.raises(ValueError), llm.async_instrument_agent_turn(hass, turn):
+        raise ValueError
+
+    assert first.observed[0][1] is turn
+    assert isinstance(first.observed[0][2], ValueError)
+    assert isinstance(second.observed[0][2], ValueError)
