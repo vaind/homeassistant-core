@@ -15,6 +15,7 @@ from homeassistant.core import DOMAIN as HOMEASSISTANT_DOMAIN, callback
 
 from . import SentryConfigEntry
 from .const import (
+    CONF_AI_DATA,
     CONF_CUSTOM_INTEGRATION_RELEASE,
     CONF_DSN,
     CONF_ENVIRONMENT,
@@ -176,6 +177,10 @@ class SentryOptionsFlow(OptionsFlowWithReload):
                     probatio.Optional(
                         CONF_TRACING,
                         default=self.config_entry.options.get(CONF_TRACING, False),
+                    ): bool,
+                    probatio.Optional(
+                        CONF_AI_DATA,
+                        default=self.config_entry.options.get(CONF_AI_DATA, False),
                     ): bool,
                     probatio.Optional(
                         CONF_TRACING_SAMPLE_RATE,

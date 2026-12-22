@@ -2,7 +2,8 @@
 
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field as dc_field
 import re
 from typing import Any, override
@@ -16,7 +17,7 @@ from homeassistant.const import (
     EVENT_HOMEASSISTANT_CLOSE,
     EVENT_SERVICE_REMOVED,
 )
-from homeassistant.core import Context, Event, HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, Context, Event, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from homeassistant.util.hass_dict import HassKey
 from homeassistant.util.json import JsonObjectType
@@ -34,6 +35,10 @@ from . import (
 )
 from .deprecation import deprecated_function
 from .singleton import singleton
+
+DATA_INSTRUMENTATIONS: HassKey[list[LLMInstrumentation]] = HassKey(
+    "llm_instrumentations"
+)
 
 ACTION_PARAMETERS_CACHE: HassKey[
     dict[str, dict[str, tuple[str | None, probatio.Schema]]]
@@ -196,6 +201,74 @@ class ToolResult:
     error: bool = False
 
 
+@dataclass(slots=True, kw_only=True)
+class AgentTurn:
+    """A turn of a conversation agent, as seen by instrumentation."""
+
+    agent_id: str
+    conversation_id: str | None
+    language: str
+    device_id: str | None
+    text: str
+    """What the user said, empty for spoken input the agent transcribes."""
+    speech: str | None = None
+    """What the agent answered, set when the turn ends without an error."""
+
+
+@dataclass(slots=True, kw_only=True)
+class ToolCall:
+    """A call of an LLM tool, as seen by instrumentation."""
+
+    tool_input: ToolInput
+    llm_context: LLMContext
+    tool: Tool | None = None
+    """The tool called, set once it is found."""
+    result: ToolResult | None = None
+    """The result, set when the tool returns."""
+
+
+class LLMInstrumentation:
+    """Observe conversation agent turns and LLM tool calls, for example to trace them.
+
+    Each method returns a context manager that is entered around the work it
+    observes, in the task doing the work, so the work's errors pass through it.
+    """
+
+    def agent_turn(self, turn: AgentTurn) -> AbstractContextManager[object]:
+        """Return a context manager entered around a conversation agent turn."""
+        return nullcontext()
+
+    def tool_call(self, call: ToolCall) -> AbstractContextManager[object]:
+        """Return a context manager entered around an LLM tool call."""
+        return nullcontext()
+
+
+@callback
+def async_register_instrumentation(
+    hass: HomeAssistant, instrumentation: LLMInstrumentation
+) -> CALLBACK_TYPE:
+    """Register instrumentation of agent turns and tool calls."""
+    instrumentations = hass.data.setdefault(DATA_INSTRUMENTATIONS, [])
+    instrumentations.append(instrumentation)
+
+    @callback
+    def unregister() -> None:
+        instrumentations.remove(instrumentation)
+
+    return unregister
+
+
+@contextmanager
+def async_instrument_agent_turn(
+    hass: HomeAssistant, turn: AgentTurn
+) -> Generator[None]:
+    """Run the registered instrumentation around a conversation agent turn."""
+    with ExitStack() as stack:
+        for instrumentation in hass.data.get(DATA_INSTRUMENTATIONS, ()):
+            stack.enter_context(instrumentation.agent_turn(turn))
+        yield
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ToolAnnotations:
     """Properties describing how a tool behaves.
@@ -272,11 +345,22 @@ class APIInstance:
             {"tool_name": tool_input.tool_name, "tool_args": tool_input.tool_args},
         )
 
+        call = ToolCall(tool_input=tool_input, llm_context=self.llm_context)
+        with ExitStack() as stack:
+            for instrumentation in self.api.hass.data.get(DATA_INSTRUMENTATIONS, ()):
+                stack.enter_context(instrumentation.tool_call(call))
+            call.result = await self._async_call_tool(call)
+            return call.result
+
+    async def _async_call_tool(self, call: ToolCall) -> ToolResult:
+        """Find and call a LLM tool."""
+        tool_input = call.tool_input
         for tool in self.tools:
             if tool.name == tool_input.tool_name:
                 break
         else:
             raise HomeAssistantError(f'Tool "{tool_input.tool_name}" not found')
+        call.tool = tool
 
         result = await tool.async_call(self.api.hass, tool_input, self.llm_context)
         if isinstance(result, ToolResult):

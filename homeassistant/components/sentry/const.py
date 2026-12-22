@@ -6,6 +6,7 @@ DOMAIN = "sentry"
 
 ISSUE_DSN_REJECTED = "dsn_rejected"
 
+CONF_AI_DATA = "ai_data"
 CONF_CUSTOM_INTEGRATION_RELEASE = "custom_integration_release"
 CONF_DSN = "dsn"
 CONF_ENVIRONMENT = "environment"

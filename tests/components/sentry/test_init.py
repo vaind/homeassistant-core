@@ -9,7 +9,9 @@ import pytest
 from pytest_homeassistant.common import MockConfigEntry
 
 from homeassistant.components.sentry import DATA_COLLECTION, _drop_query_breadcrumb
+from homeassistant.components.sentry.ai_tracing import SentryLLMInstrumentation
 from homeassistant.components.sentry.const import (
+    CONF_AI_DATA,
     CONF_DSN,
     CONF_ENVIRONMENT,
     CONF_EVENT_MISUSE,
@@ -32,7 +34,7 @@ from homeassistant.const import (
     __version__ as current_version,
 )
 from homeassistant.core import CoreState, HomeAssistant
-from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers import issue_registry as ir, llm
 
 DSN = "http://public@example.com/1"
 
@@ -391,3 +393,40 @@ def test_drop_query_breadcrumb() -> None:
     )
     crumb = {"category": "httplib", "message": "GET"}
     assert _drop_query_breadcrumb(crumb, {}) is crumb
+
+
+@pytest.mark.parametrize(
+    ("options", "registered"),
+    [
+        pytest.param({CONF_TRACING: True}, True, id="tracing"),
+        pytest.param({}, False, id="no_tracing"),
+    ],
+)
+async def test_ai_tracing(
+    hass: HomeAssistant,
+    sentry_mock: MagicMock,
+    options: dict[str, Any],
+    registered: bool,
+) -> None:
+    """Test AI agents are traced only with tracing on, until unload."""
+    entry = await _setup(hass, options)
+
+    assert (
+        any(
+            isinstance(instrumentation, SentryLLMInstrumentation)
+            for instrumentation in hass.data.get(llm.DATA_INSTRUMENTATIONS, [])
+        )
+        is registered
+    )
+    assert sentry_mock.init.call_args[1]["data_collection"] is DATA_COLLECTION
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert not hass.data.get(llm.DATA_INSTRUMENTATIONS)
+
+
+async def test_ai_data(hass: HomeAssistant, sentry_mock: MagicMock) -> None:
+    """Test the SDK collects AI data when the user opts in."""
+    await _setup(hass, {CONF_AI_DATA: True})
+
+    data_collection = sentry_mock.init.call_args[1]["data_collection"]
+    assert data_collection["gen_ai"] == {"inputs": True, "outputs": True}

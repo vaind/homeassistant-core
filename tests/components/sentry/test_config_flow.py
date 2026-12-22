@@ -7,6 +7,7 @@ from pytest_homeassistant.common import MockConfigEntry
 from sentry_sdk.utils import BadDsn
 
 from homeassistant.components.sentry.const import (
+    CONF_AI_DATA,
     CONF_CUSTOM_INTEGRATION_RELEASE,
     CONF_ENVIRONMENT,
     CONF_EVENT_CUSTOM_COMPONENTS,
@@ -160,6 +161,7 @@ async def test_options_flow(hass: HomeAssistant) -> None:
         result = await hass.config_entries.options.async_configure(
             result["flow_id"],
             user_input={
+                CONF_AI_DATA: True,
                 CONF_CUSTOM_INTEGRATION_RELEASE: False,
                 CONF_ENVIRONMENT: "Test",
                 CONF_EVENT_CUSTOM_COMPONENTS: True,
@@ -178,6 +180,7 @@ async def test_options_flow(hass: HomeAssistant) -> None:
 
     assert result.get("type") is FlowResultType.CREATE_ENTRY
     assert result.get("data") == {
+        CONF_AI_DATA: True,
         CONF_CUSTOM_INTEGRATION_RELEASE: False,
         CONF_ENVIRONMENT: "Test",
         CONF_EVENT_CUSTOM_COMPONENTS: True,
